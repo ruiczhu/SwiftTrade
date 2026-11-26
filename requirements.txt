@@ -1,0 +1,2 @@
+websockets==16.1.1
+python-socks[asyncio]>=2.4,<3

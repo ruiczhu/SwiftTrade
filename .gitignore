@@ -1,0 +1,20 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+.idea/
+.vscode/
+*.log
+
+# Local account configuration and credentials
+/config/
+.env
+.env.*
+*.sqlite3*
+*.db
+*.pem
+*.key
+
+# Local tests
+/test_*.py

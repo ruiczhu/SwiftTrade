@@ -1,0 +1,662 @@
+"""本机手动合约交易面板。运行 python manual_trade.py 打开窗口。"""
+import json
+import re
+import secrets
+import subprocess
+import threading
+import time
+import webbrowser
+from decimal import Decimal as D, ROUND_FLOOR
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from uuid import uuid4
+
+from exchange import Binance, ExchangeError
+from manual_market import Market
+from profiles import Profiles
+from trade_socket import TradeSocket, UserStream, LivePositions
+
+SYMBOL = "SOXLUSDT"
+
+ACTIONS = {"q": ("BUY", "LONG"), "w": ("SELL", "SHORT"),
+           "a": ("SELL", "LONG"), "s": ("BUY", "SHORT")}
+PREFIX = "manual-"
+
+# priceMatch, resting/crossing fee and depth refer to the same selection.
+MODES = {"QUEUE": "同向 1", "QUEUE_5": "同向 5", "OPPONENT": "对手 1", "OPPONENT_5": "对手 5"}
+
+
+class ManualExchange(Binance):
+    def __init__(self, pair=None):
+        super().__init__(pair)
+        self.trading = TradeSocket(self)
+        self.account_socket = TradeSocket(self)
+
+    def write(self, method, params):
+        return self.trading.request({"POST": "order.place", "DELETE": "order.cancel"}[method], params)
+
+    def cancel(self, symbol, client_id):
+        return self.write("DELETE", dict(symbol=symbol, origClientOrderId=client_id))
+
+    def leverage(self, symbol, value):
+        return self._request("/fapi/v1/leverage", dict(symbol=symbol, leverage=value),
+                             method="POST", signed=True)
+
+
+def amount(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{0,14}(?:\.[0-9]{1,12})?", value) or not value:
+        raise ValueError("请输入十进制数量")
+    qty = D(value)
+    if qty <= 0:
+        raise ValueError("数量必须大于零")
+    return qty
+
+
+def maintenance(notional, tiers):
+    tier = next((t for t in tiers if notional <= D(t["notionalCap"])), tiers[-1])
+    return max(D(0), notional * D(tier["maintMarginRatio"]) - D(tier["cum"]))
+
+
+def liquidation(state, leg, qty, price):
+    """Estimate the mark price where equity equals maintenance, other marks constant."""
+    sign = 1 if leg == "LONG" else -1
+    isolated = state["isolated"]
+    rows = [p for p in state["positions"] if not isolated or p["positionSide"] == leg]
+    balance = (sum(D(p["isolatedWallet"]) for p in rows) + qty * price / state["lev"]
+               if isolated else state["crossEquity"] - state["otherMM"])
+    balance -= qty * price * state["fee"]
+
+    def excess(mark):
+        equity = balance + sign * qty * (mark - price)
+        mm = D(0)
+        for side in ("LONG", "SHORT"):
+            pos = next((p for p in rows if p["positionSide"] == side), None)
+            size = D(pos["positionAmt"]) if pos else D(0)
+            if pos:
+                ref = D(pos["entryPrice"] if isolated else pos["markPrice"])
+                equity += size * (mark - ref)
+            total = abs(size) + (qty if side == leg else 0)
+            mm += maintenance(total * mark, state["tiers"])
+        return equity - mm
+
+    safe = price
+    if excess(safe) <= 0:
+        return "保证金不足"
+    danger = D(0)
+    if sign < 0 or excess(danger) > 0:
+        danger = price * 2
+        for _ in range(24):
+            if excess(danger) <= 0:
+                break
+            danger *= 2
+        else:
+            danger = D(0)
+    if excess(danger) > 0:
+        return "无正数触发价"
+    for _ in range(56):
+        mid = (danger + safe) / 2
+        if excess(mid) > 0:
+            safe = mid
+        else:
+            danger = mid
+    return format(safe.quantize(state["tick"].normalize()), "f")
+
+
+class Panel:
+    def __init__(self, api, symbol=SYMBOL, base="SOXL", margin="USDT"):
+        self.symbol, self.base, self.margin = symbol, base, margin
+        self.api = api
+        self.lock = threading.Lock()
+        self.state = None
+        self.updated = 0
+        self.last_action = 0
+        self.market = Market(api, symbol)
+        self.live = LivePositions(symbol)
+        self.orders_revision = 0
+        self.order_pushes = {}
+        self.orders_lock = threading.Lock()
+        self.history_lock = threading.Lock()
+        self.order_cache = {}
+        self.history_due = 0
+        self.history_warning = ""
+        self.latest_ack = 0
+        self.wallet = None
+        self.spec = None
+        self.spec_time = 0
+        self.unknown = None
+        self.account_lock = threading.Lock()
+
+    def private(self, endpoint, **params):
+        method = {"/fapi/v3/account": "v2/account.status",
+                  "/fapi/v3/positionRisk": "v2/account.position"}.get(endpoint)
+        if method:
+            return self.api.account_socket.request(method, params)
+        return self.api.call(endpoint, params, signed=True)
+
+    def settings(self):
+        if self.spec and time.monotonic() - self.spec_time < 300:
+            return self.spec
+        self.api.sync()
+        specs = self.api.call("/fapi/v1/exchangeInfo")["symbols"]
+        spec = next((s for s in specs if s["symbol"] == self.symbol), {})
+        if spec.get("status") != "TRADING":
+            raise ValueError(f"{self.symbol} 当前不可交易")
+        account_config = self.private("/fapi/v1/accountConfig")
+        if not account_config["dualSidePosition"]:
+            raise ValueError("当前为单向持仓，请在币安选择双向持仓后使用")
+        cfg = self.private("/fapi/v1/symbolConfig", symbol=self.symbol)[0]
+        tiers = self.private("/fapi/v1/leverageBracket", symbol=self.symbol)[0]["brackets"]
+        fees = self.private("/fapi/v1/commissionRate", symbol=self.symbol)
+        filters = {f["filterType"]: f for f in spec["filters"]}
+        lot = filters["LOT_SIZE"]
+        self.spec = dict(lev=D(cfg["leverage"]), cap=D(cfg["maxNotionalValue"]),
+                         multi_asset=account_config["multiAssetsMargin"],
+                         isolated=cfg["marginType"].upper() == "ISOLATED",
+                         tick=D(filters["PRICE_FILTER"]["tickSize"]), step=D(lot["stepSize"]),
+                         minimum=D(lot["minQty"]), maximum=D(lot["maxQty"]),
+                         minNotional=D(filters["MIN_NOTIONAL"]["notional"]),
+                         tiers=tiers, taker=D(fees["takerCommissionRate"]), fee=max(D(0), D(fees["makerCommissionRate"])))
+        self.spec_time = time.monotonic()
+        return self.spec
+
+    def book(self):
+        book = self.market.snapshot()
+        if not book.get("bids"):
+            raise ValueError("等待新盘口")
+        return book
+
+    def change_leverage(self, value):
+        if not isinstance(value, str) or value not in ("1", "5", "10", "15", "20"):
+            raise ValueError("请选择 1、5、10、15 或 20 倍杠杆")
+        if not self.lock.acquire(False):
+            raise ValueError("上一操作处理中")
+        try:
+            with self.account_lock:
+                maximum = max(int(t["initialLeverage"]) for t in self.settings()["tiers"])
+                if int(value) > maximum:
+                    raise ValueError(f"本合约最高 {maximum}×")
+                self.spec = self.state = None
+                result = self.api.leverage(self.symbol, int(value))
+                return f"币安已设置 {self.symbol} 杠杆 {result['leverage']}×"
+        finally:
+            self.last_action = time.monotonic()
+            self.lock.release()
+
+    def refresh(self):
+        previous = self.updated
+        with self.account_lock:
+            if self.state and self.updated > max(previous, self.last_action):
+                return self.state
+            return self._refresh()
+
+    def _refresh(self):
+        start = time.monotonic()
+        spec = self.settings()
+        account = self.private("/fapi/v3/account")
+        asset = next(a for a in account["assets"] if a["asset"] == self.margin)
+        if spec["multi_asset"]:
+            balance, equity, unit = account["totalWalletBalance"], account["totalMarginBalance"], "USD"
+        else:
+            balance, equity, unit = asset["walletBalance"], asset["marginBalance"], self.margin
+        self.wallet = dict(balance=balance, equity=equity, unit=unit, readAt=time.time_ns() // 1_000_000)
+        version = self.live.version
+        positions = self.private("/fapi/v3/positionRisk")
+        live = self.live.snapshot()
+        reuse_orders = (live is not None and self.updated > self.last_action
+                       and live[2] >= self.latest_ack and time.monotonic() - self.live.synced < 65)
+        orders = live[1] if reuse_orders else self.private("/fapi/v1/openOrders", symbol=self.symbol)
+        current = [p for p in positions if p["symbol"] == self.symbol and D(p["positionAmt"])]
+        state = dict(spec, positions=current, orders=orders, available=D(asset["availableBalance"]),
+                     crossEquity=D(asset["crossWalletBalance"]) + D(asset["crossUnPnl"]),
+                     otherMM=sum(D(p["maintMargin"]) for p in positions if p["symbol"] != self.symbol
+                                 and p["marginAsset"] == self.margin and not D(p["isolatedWallet"])))
+        if spec["multi_asset"] and not spec["isolated"]:
+            # Binance reports multi-asset totals in USD. Approximate 1 USDT = 1 USD.
+            state.update(crossEquity=D(account["totalMarginBalance"]),
+                         available=D(account["availableBalance"]),
+                         otherMM=max(D(0), D(account["totalMaintMargin"]) -
+                                     sum(D(p["maintMargin"]) for p in current)))
+        self.live.reconcile(version, current, orders)
+        self.state, self.updated = state, start
+        return state
+
+    def metrics(self, state, book, key, mode="QUEUE"):
+        side, leg = ACTIONS[key]
+        if mode not in MODES:
+            raise ValueError("无效挂价方式")
+        opponent = mode.startswith("OPPONENT")
+        levels = book["bids" if (side == "BUY") != opponent else "asks"]
+        index = 4 if mode.endswith("_5") else 0
+        if len(levels) <= index:
+            raise ValueError("盘口档位不足")
+        price = D(levels[index])
+        fee = state["taker"] if opponent else state["fee"]
+        pos = next((p for p in state["positions"] if p["positionSide"] == leg), None)
+        held = abs(D(pos["positionAmt"])) if pos else D(0)
+        orders = [o for o in state["orders"] if o["positionSide"] == leg and o["side"] == side]
+        pending = sum(D(o["origQty"]) - D(o["executedQty"]) for o in orders)
+        if key in "as":
+            limit = held - pending
+        else:
+            cash = state["available"] / (price * (1 / state["lev"] + fee))
+            limit = min(cash, state["cap"] / price - held - pending)
+        limit = max(D(0), min(limit, state["maximum"]))
+        maximum = (limit / state["step"]).to_integral_value(rounding=ROUND_FLOOR) * state["step"]
+        return price, held, maximum
+
+    def streamed_preview(self, state, book, value, mode):
+        live = self.live.snapshot()
+        changed = False
+        if live:
+            legs, orders, _ = live
+            baseline = {p["positionSide"]: p for p in state["positions"]}
+            positions = []
+            for leg, (size, entry) in legs.items():
+                old = baseline.get(leg, {})
+                changed |= D(size) != D(old.get("positionAmt", 0)) or D(entry) != D(old.get("entryPrice", 0))
+                if D(size):
+                    positions.append(dict(old, positionSide=leg, positionAmt=size, entryPrice=entry))
+            state = dict(state, orders=orders, positions=positions)
+        return self.preview(state, book, value, mode, changed)["details"]
+
+    def close_details(self):
+        snapshot = self.live.snapshot()
+        state = self.state
+        if snapshot is None or not state or time.monotonic() - self.updated > 75:
+            return None
+        legs, orders, _ = snapshot
+        book = self.market.snapshot()
+        if not book.get("bids"):
+            return None
+        positions = [dict(positionSide=leg, positionAmt=size) for leg, (size, _) in legs.items()]
+        live_state = dict(state, positions=positions, orders=orders)
+        details = {}
+        for key in ("a", "s"):
+            _, leg = ACTIONS[key]
+            _, held, maximum = self.metrics(live_state, book, key)
+            details[key] = dict(held=str(held), maximum=str(maximum),
+                                cost=legs[leg][1] if held else None)
+        return details
+
+    def trade(self, key, value, mode="QUEUE"):
+        if not self.lock.acquire(False):
+            raise ValueError("上一操作处理中")
+        try:
+            if key == "cancel":
+                live = self.live.snapshot()
+                if live and not self.unknown and live[2] >= self.latest_ack:
+                    orders = live[1]
+                else:
+                    orders = self.private("/fapi/v1/openOrders", symbol=self.symbol)
+                own = [o for o in orders if o["clientOrderId"].startswith(PREFIX)]
+                if not own:
+                    raise ValueError("没有本工具可撤的挂单")
+                order = max(own, key=lambda o: int(o["orderId"]))
+                try:
+                    self.api.cancel(self.symbol, order["clientOrderId"])
+                finally:
+                    self.live.invalidate()
+                return f"已撤单 #{order['orderId']}"
+            if key not in ACTIONS:
+                raise ValueError("无效操作")
+            if mode not in MODES:
+                raise ValueError("无效挂价方式")
+            qty = amount(value)
+            if self.unknown:
+                previous = self.private("/fapi/v1/order", symbol=self.symbol, origClientOrderId=self.unknown)
+                self.unknown = None
+                return f"上一笔已核实 #{previous['orderId']} · {previous['status']}，本次未追加委托"
+            state = self.state
+            closes = self.close_details() if key in "as" else None
+            if closes is not None:
+                maximum = D(closes[key]["maximum"])
+            else:
+                if state is None or self.updated <= self.last_action or time.monotonic() - self.updated > 8:
+                    state = self.refresh()
+                price, _, maximum = self.metrics(state, self.book(), key, mode)
+            if qty % state["step"]:
+                raise ValueError(f"数量步长为 {state['step']}")
+            if key in "as":
+                qty = min(qty, maximum)
+            if qty < state["minimum"] or qty > maximum:
+                raise ValueError(f"当前可委托数量为 {maximum}")
+            if key in "qw" and qty * price < state["minNotional"]:
+                raise ValueError(f"开仓委托至少 {state['minNotional']} {self.margin}")
+            side, leg = ACTIONS[key]
+            cid = PREFIX + uuid4().hex[:26]
+            try:
+                result = self.api.write("POST", dict(symbol=self.symbol, type="LIMIT",
+                    timeInForce="GTX" if mode.startswith("QUEUE") else "GTC",
+                    side=side, positionSide=leg, quantity=format(qty, "f"), priceMatch=mode,
+                    newClientOrderId=cid, newOrderRespType="ACK"))
+            except (ConnectionError, ExchangeError) as exc:
+                if isinstance(exc, ConnectionError) or exc.status >= 500 or exc.code in (-1006, -1007):
+                    self.live.invalidate()
+                    self.unknown = cid
+                    raise ValueError(f"委托状态待核对 {cid}，请查看币安订单记录") from None
+                raise
+            self.latest_ack = int(result["orderId"])
+            if key in "as":
+                self.live.invalidate()
+            return f"已提交 {qty} · {MODES[mode]} · #{result['orderId']}"
+        finally:
+            self.last_action = time.monotonic()
+            self.lock.release()
+
+    def history(self):
+        orders = self.private("/fapi/v1/allOrders", symbol=self.symbol, limit=20)
+        return self.order_rows(orders)
+
+    def order_rows(self, orders):
+        directions = {("BUY", "LONG"): "开多", ("SELL", "LONG"): "平多",
+                      ("SELL", "SHORT"): "开空", ("BUY", "SHORT"): "平空"}
+        return [dict(id=str(o["orderId"]), time=o["time"], direction=directions.get((o["side"], o["positionSide"]),
+                     "买入" if o["side"] == "BUY" else "卖出"), quantity=o["origQty"],
+                     filled=o["executedQty"], price=o["price"], average=o["avgPrice"], status=o["status"])
+                for o in sorted(orders, key=lambda row: (row["time"], row["orderId"]), reverse=True)]
+
+    def pushed_order(self, event):
+        o = event["o"]
+        raw = dict(orderId=o["i"], time=o.get("T", event["T"]), side=o["S"], positionSide=o["ps"],
+                   origQty=o["q"], executedQty=o["z"], price=o["p"], avgPrice=o["ap"], status=o["X"])
+        row = self.order_rows([raw])[0]
+        with self.orders_lock:
+            self.order_pushes[row["id"]] = (event["T"], row)
+            self.orders_revision += 1
+
+    def order_lists(self, connected, force=False):
+        with self.history_lock:
+            if force or time.monotonic() >= self.history_due:
+                try:
+                    orders = self.private("/fapi/v1/allOrders", symbol=self.symbol, limit=20)
+                    opens = self.private("/fapi/v1/openOrders", symbol=self.symbol)
+                    cache = {}
+                    for o in orders + opens:
+                        row = self.order_rows([o])[0]
+                        cache[row["id"]] = (o.get("updateTime", o["time"]), row)
+                    self.order_cache = cache
+                    with self.orders_lock:
+                        self.order_pushes = {k:v for k,v in self.order_pushes.items()
+                                             if k not in cache or v[0] > cache[k][0]}
+                    self.history_warning = ""
+                    self.history_due = time.monotonic() + 60
+                except (ConnectionError, ExchangeError) as exc:
+                    auth = isinstance(exc, ExchangeError) and exc.code == -2015
+                    self.history_warning = ("历史快照鉴权失败（-2015），请核对权限和出口 IP 白名单"
+                                            if auth else "历史快照暂未同步")
+                    self.history_due = time.monotonic() + 60
+            merged = self.order_cache.copy()
+            with self.orders_lock:
+                for k,(stamp,row) in self.order_pushes.items():
+                    if k not in merged or stamp >= merged[k][0]:
+                        merged[k] = (stamp,row)
+            rows = sorted((item[1] for item in merged.values()),key=lambda r:(r["time"],int(r["id"])),reverse=True)
+            working = ("NEW","PARTIALLY_FILLED")
+            return dict(open=[r for r in rows if r["status"] in working],
+                        history=[r for r in rows if r["status"] not in working][:20],warning=self.history_warning)
+
+    def overview(self, value, mode="QUEUE", force=False):
+        state = self.state
+        if force or state is None or self.updated <= self.last_action or time.monotonic() - self.updated >= 60:
+            state = self.refresh()
+        return self.preview(state, self.book(), value, mode)
+
+    def preview(self, state, book, value, mode, risk_pending=False):
+        qty = amount(value) if value else None
+        details = {}
+        for key in ACTIONS:
+            price, held, maximum = self.metrics(state, book, key, mode)
+            item = dict(held=format(held, "f"), maximum=format(maximum, "f"))
+            position = next((p for p in state["positions"] if p["positionSide"] == ACTIONS[key][1]), None)
+            entry = D(position["entryPrice"]) if position else D(0)
+            if held:
+                item["cost"] = format(entry, "f")
+            if key in "as" and qty and maximum > 0:
+                item["after"] = "已清仓" if min(qty, maximum) == held else item["cost"]
+            if key in "qw" and qty:
+                if qty <= maximum:
+                    projected = (entry * held + price * qty) / (held + qty)
+                    item["after"] = format(projected.quantize(state["tick"].normalize()), "f")
+                item["liq"] = "待核对保证金" if risk_pending else (liquidation(dict(state, fee=state["taker"]) if mode.startswith("OPPONENT") else state, ACTIONS[key][1], qty, price)
+                               if qty <= maximum else "超出可开量")
+            details[key] = item
+        return dict(details=details, step=str(state["step"]), book=book,
+                    maxLev=max(int(t["initialLeverage"]) for t in state["tiers"]),
+                    mode="逐仓" if state["isolated"] else ("联合保证金全仓" if state["multi_asset"] else "全仓"),
+                    lev=str(state["lev"]))
+
+
+class ContractSession:
+    def __init__(self, api):
+        self.api = api
+        self.active = (0, Panel(api))
+        self.operations = threading.Lock()
+        self.catalog_lock = threading.Lock()
+        self.catalog = {}
+        self.catalog_time = 0
+        self.pending = {}
+        self.stream_lock = threading.Lock()
+        self.connected = False
+
+    def connection(self, connected):
+        with self.stream_lock:
+            self.connected = connected
+            self.active[1].live.connection(connected)
+            if connected:
+                self.active[1].history_due = 0
+
+    def event(self, event):
+        with self.stream_lock:
+            panel = self.active[1]
+            panel.live.event(event)
+            if event.get("e") == "ORDER_TRADE_UPDATE" and event["o"]["s"] == panel.symbol:
+                panel.pushed_order(event)
+
+    def contracts(self, force=False):
+        with self.catalog_lock:
+            if force or not self.catalog or time.monotonic() - self.catalog_time >= 60:
+                rows = self.api.call("/fapi/v1/exchangeInfo")["symbols"]
+                self.catalog = {r["symbol"]: r for r in rows if r["status"] == "TRADING"
+                                and r["contractType"] in ("PERPETUAL", "TRADIFI_PERPETUAL")
+                                and r["marginAsset"] in ("USDT", "USDC")
+                                and r["marginAsset"] == r["quoteAsset"]}
+                self.catalog_time = time.monotonic()
+            return self.catalog
+
+    def selection(self):
+        version, panel = self.active
+        return dict(symbol=panel.symbol, base=panel.base, version=version)
+
+    def checked(self, payload):
+        version, panel = self.active
+        if payload.get("symbol") != panel.symbol or payload.get("version") != version:
+            raise ValueError("当前合约已切换，请刷新窗口")
+        return panel
+
+    def operate(self, path, payload):
+        if not self.operations.acquire(False):
+            raise ValueError("上一操作处理中")
+        try:
+            panel = self.checked(payload)
+            if path == "/select":
+                target = payload.get("target")
+                row = self.contracts().get(target)
+                if not row:
+                    raise ValueError("请选择当前可交易的永续合约")
+                if target != panel.symbol:
+                    new = Panel(self.api, target, row["baseAsset"], row["marginAsset"])
+                    self.pending[panel.symbol] = panel.unknown
+                    new.unknown = self.pending.get(target)
+                    panel.market.stopped.set()
+                    with self.stream_lock:
+                        new.live.connection(self.connected)
+                        self.active = (self.active[0] + 1, new)
+                    new.market.start()
+                return self.selection()
+            if path == "/leverage":
+                return dict(message=panel.change_leverage(payload.get("value")))
+            return dict(message=panel.trade(payload["key"], payload.get("qty"), payload.get("mode", "QUEUE")))
+        finally:
+            self.operations.release()
+
+
+def start_streams(session):
+    session.active[1].market.start()
+    stream = UserStream(session.api, session.event, session.connection)
+    threading.Thread(target=session.api.trading.maintain, daemon=True).start()
+    if session.api.key:
+        threading.Thread(target=session.api.account_socket.maintain, daemon=True).start()
+        threading.Thread(target=stream.run, daemon=True).start()
+    return stream
+
+
+def main():
+    profiles = Profiles()
+    session = ContractSession(ManualExchange(profiles.pair(profiles.active())))
+    user_stream = start_streams(session)
+    manual_lock = False
+    writes = threading.Lock()
+    pending_by_account = {}
+    token = secrets.token_urlsafe(32)
+    page = Path(__file__).with_name("manual_trade.html").read_bytes()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, status, data, mime="application/json"):
+            if mime == "application/json":
+                data = json.dumps(data).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            if self.path != "/" or self.headers.get("Host") != host:
+                return self.reply(404, {})
+            self.reply(200, page, "text/html; charset=utf-8")
+
+        def change(self, payload):
+            nonlocal session, user_stream, manual_lock
+            if not writes.acquire(False):
+                raise ValueError("上一操作处理中")
+            try:
+                panel = session.checked(payload)
+                if self.path == "/lock":
+                    if not isinstance(payload.get("locked"), bool):
+                        raise ValueError("交易锁状态无效")
+                    manual_lock = payload["locked"]
+                    return dict(locked=manual_lock)
+                if manual_lock and self.path in ("/trade","/leverage"):
+                    raise ValueError("手动锁已开启")
+                if self.path != "/profiles":
+                    if not panel.api.key and self.path != "/select":
+                        raise ValueError("请先启用密钥配置")
+                    result = session.operate(self.path, payload)
+                    if self.path == "/select":
+                        result["profile"] = profiles.active()
+                    return result
+                action = payload.get("action")
+                name = payload.get("name", "").strip()
+                if action == "add":
+                    profiles.add(name, payload.get("key","").strip(), payload.get("secret","").strip())
+                elif action == "rename":
+                    new_name = payload.get("newName", "").strip()
+                    profiles.rename(name, new_name)
+                    if name in pending_by_account:
+                        pending_by_account[new_name] = pending_by_account.pop(name)
+                elif action == "delete":
+                    profiles.delete(name)
+                    pending_by_account.pop(name, None)
+                elif action == "use" and name != profiles.active():
+                    api = ManualExchange(profiles.pair(name))
+                    if name:
+                        api.sync()
+                        api.call("/fapi/v3/account", signed=True)
+                    new = ContractSession(api)
+                    selected = Panel(api,panel.symbol,panel.base,panel.margin)
+                    new.active = (session.active[0]+1,selected)
+                    session.pending[panel.symbol] = panel.unknown
+                    pending_by_account[profiles.active()] = session.pending
+                    new.pending = pending_by_account.get(name,{})
+                    selected.unknown = new.pending.get(panel.symbol)
+                    profiles.select(name)
+                    user_stream.stopped.set()
+                    panel.market.stopped.set()
+                    session.api.trading.close()
+                    session.api.account_socket.close()
+                    session = new
+                    user_stream = start_streams(new)
+                return dict(**profiles.view(), current=dict(**session.selection(),profile=profiles.active()))
+            finally:
+                writes.release()
+
+        def do_POST(self):
+            if (self.headers.get("Host") != host or self.headers.get("Origin") != origin
+                    or not secrets.compare_digest(self.headers.get("X-Panel", ""), token)):
+                return self.reply(403, {})
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                if not 0 < length <= 4096:
+                    raise ValueError("请求长度无效")
+                payload = json.loads(self.rfile.read(length))
+                if self.path == "/contracts":
+                    data = dict(symbols=sorted(session.contracts(payload.get("force") is True)))
+                elif self.path == "/current":
+                    data = dict(**session.selection(), profile=profiles.active())
+                elif self.path in ("/trade", "/leverage", "/select", "/profiles", "/lock"):
+                    data = self.change(payload)
+                elif self.path == "/history":
+                    panel = session.checked(payload)
+                    data = panel.order_lists(session.connected, payload.get("force") is True) if panel.api.key else dict(open=[],history=[])
+                elif self.path in ("/book", "/state"):
+                    panel = session.checked(payload)
+                    if self.path == "/state":
+                        data = panel.overview(payload.get("qty"), payload.get("mode","QUEUE"), payload.get("force") is True)
+                    else:
+                        data = panel.market.snapshot()
+                        data.update(locked=manual_lock, wallet=panel.wallet, closes=panel.close_details(),
+                                    ordersRevision=panel.orders_revision, pingMs=panel.api.trading.ping_ms,
+                                    tradingReady=bool(panel.api.key) and panel.api.trading.ready, privateReady=session.connected)
+                        state = panel.state
+                        mode = payload.get("mode", "QUEUE")
+                        levels = 5 if mode.endswith("_5") else 1
+                        if (state and time.monotonic() - panel.updated < 75
+                                and min(len(data.get(side, [])) for side in ("asks", "bids")) >= levels):
+                            data["preview"] = panel.streamed_preview(state, data, payload.get("qty"), mode)
+                else:
+                    return self.reply(404, {})
+            except (ValueError, ConnectionError, ExchangeError) as exc:
+                return self.reply(400, dict(error=str(exc)))
+            except Exception:
+                return self.reply(500, dict(error="接口数据异常，请检查连接和合约配置"))
+            self.reply(200, data)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    host = f"127.0.0.1:{server.server_port}"
+    origin = "http://" + host
+    url = origin + "/#" + token
+    chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    if chrome.exists():
+        subprocess.Popen([str(chrome), "--app=" + url, "--window-size=790,580"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        webbrowser.open(url)
+    print("本机 SwiftTrade 窗口已打开。按 Ctrl+C 关闭服务。", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        user_stream.stopped.set()
+        session.api.trading.close()
+        session.api.account_socket.close()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

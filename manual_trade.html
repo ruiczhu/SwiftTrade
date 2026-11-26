@@ -1,0 +1,446 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SOXLUSDT · SwiftTrade</title>
+<style>
+:root{
+  color-scheme:dark; --canvas:#050609; --panel:#10131b; --field:#070a10;
+  --line:#303442; --text:#f5f6f8; --muted:#c1c6d2; --paper:#b3a6ff;
+  --long:#08d9d6; --short:#ff2f63; --ink:#171920;
+  --grid:repeating-linear-gradient(0deg,transparent 0 9px,#17192019 9px 10px),repeating-linear-gradient(90deg,transparent 0 9px,#17192019 9px 10px);
+}
+*{box-sizing:border-box}
+body{margin:0;height:100dvh;display:flex;flex-direction:column;background:var(--canvas);color:var(--text);font:14px/1.4 Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{width:100%;max-width:960px;min-height:0;flex:1;overflow:auto;margin:0 auto;padding:12px}
+button,input,select{font:inherit;border-radius:4px;border:1px solid var(--line)}
+button{cursor:pointer;background:#373d4b;color:var(--text);padding:6px 12px;font-weight:600}
+button:disabled{cursor:default;color:#b5bac6;background:#303440}
+button:enabled:hover{filter:brightness(1.09)}
+button:enabled:active{transform:translateY(1px)}
+:focus-visible{outline:2px solid var(--paper);outline-offset:2px}
+input,select{min-width:0;background:var(--field);color:var(--text);padding:0 10px;height:36px}
+input::placeholder{color:#a1a8b8}
+small,label,.lever-label{color:var(--muted)}
+header,.wallet,.layout>section,aside,.history{background:var(--panel);border-radius:5px}
+header{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;padding:10px 14px;border-bottom:1px solid var(--line);border-radius:5px 5px 0 0}
+h1{margin:0;font-size:24px;letter-spacing:-.03em}
+#contractForm{margin-left:auto;display:flex;gap:5px}
+#search{width:160px}
+.wallet{display:flex;gap:10px 24px;flex-wrap:wrap;padding:9px 14px;border-radius:0 0 5px 5px;color:var(--muted);font-size:12px}
+.wallet strong,.wallet b{margin-left:5px;color:var(--text);font-size:16px}
+.layout{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(200px,1fr);gap:10px;margin-top:10px;align-items:stretch}
+.layout>section,aside{min-width:0;padding:12px}
+.settings{display:grid;grid-template-columns:minmax(80px,1fr) minmax(0,2fr);gap:10px;align-items:end}
+.settings label,dialog label{display:grid;min-width:0;gap:4px;font-size:12px}
+.lever-label{display:block;font-size:12px;margin-bottom:4px}
+.lever-buttons{display:flex;gap:3px}
+.lever-buttons button{height:36px;flex:1;white-space:nowrap;padding:0 3px;font-size:12px}
+.lever-buttons button:first-child{flex:1.4}
+.lever-buttons button[aria-pressed=true]{background:var(--paper);color:var(--ink);border-color:var(--paper)}
+.qty-row{grid-column:1/-1}
+.qty-label,.mid div{display:flex;align-items:baseline;justify-content:space-between;gap:5px}
+#hint{font-size:11px}
+#qty[readonly]{border-color:var(--long)}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin:12px 0 7px}
+.grid button{position:relative;min-height:88px;text-align:left;padding:8px 10px;border:0;font-size:21px;font-weight:750;line-height:1.2}
+#q,#a,.long-order{background-color:var(--long);color:var(--ink)}
+#w,#s,.short-order{background-color:var(--short);color:var(--ink)}
+#q:disabled,#a:disabled{background-color:#144446;color:#f0f7f7}
+#w:disabled,#s:disabled{background-color:#542139;color:#fff1f5}
+.grid[data-locked="true"] #q,.grid[data-locked="true"] #a{background-color:var(--long);color:#041213}
+.grid[data-locked="true"] #w,.grid[data-locked="true"] #s{background-color:var(--short);color:#18040b}
+.grid[data-locked="true"] button:disabled kbd{background:#161920;color:white}
+.grid[data-locked="true"] button:enabled{box-shadow:inset 0 0 0 2px #ffffffa6}
+#a,#s,.closing-order{background-image:var(--grid)}
+.grid button span{display:block;margin-top:4px;white-space:pre-line;font:500 12px/1.4 system-ui;overflow-wrap:anywhere}
+kbd{float:right;padding:1px 4px;border:1px solid currentColor;border-radius:3px;font:600 11px/1.4 monospace}
+.cancel{width:100%;text-align:left;padding:9px 10px;background:#414757}
+#result{margin-top:7px;font-size:12px;overflow-wrap:anywhere}
+#result:empty,#health:empty{display:none}
+aside{background:#090d14}
+.book-head,.level{display:grid;grid-template-columns:2.6em 1fr 1fr;gap:3px;padding:0 4px;text-align:right;font-size:12px;line-height:18px}
+.book-head>:first-child,.level>:first-child{text-align:left}
+.book-head{background:#202635;color:var(--muted);line-height:24px;margin-bottom:4px}
+.level{background:linear-gradient(to right,#165354 var(--depth,0%),transparent 0);color:var(--long)}
+.level.ask{background:linear-gradient(to right,#572b3a var(--depth,0%),transparent 0);color:#ff83a2}
+.level small,.level span{color:#e2e4eb}
+.mid{background:var(--panel);border-block:1px solid var(--line);margin:4px 0;padding:4px}
+.mid strong{font-size:20px}
+.feed,.history>small{font-size:11px;color:var(--muted)}
+.history{margin-top:10px;padding-bottom:5px;overflow:hidden}
+.history h2{margin:0;padding:8px 12px;font-size:15px}
+.history h2 small{font-size:11px;font-weight:500;margin-left:4px}
+.history-scroll{max-height:180px;overflow:auto}
+.history>small{display:block;padding:2px 12px}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{text-align:right;padding:5px 9px;white-space:nowrap;border-bottom:1px solid #373d49}
+th{position:sticky;top:0;background:#202635;color:#e1e4eb;font-weight:550}
+th:first-child,td:first-child{text-align:left}
+.statusbar{flex:none;display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:3px 14px;background:var(--paper);color:var(--ink);padding:5px 10px;font-size:12px}
+.statusbar button{background:var(--panel);padding:3px 9px;color:white;border:0}
+.statusbar :focus-visible{outline-color:var(--ink)}
+dialog{width:min(420px,94vw);background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:18px}
+dialog::backdrop{background:#080a12ba}
+dialog h2{margin:0 0 12px;font-size:18px}
+dialog label{margin:10px 0}
+@media(max-width:620px){
+  main{padding:7px}.layout{gap:6px;grid-template-columns:minmax(0,1fr) minmax(145px,35%)}
+  .layout>section,aside{padding:7px}.settings{grid-template-columns:1fr;gap:6px}
+  .grid{gap:4px}.grid button{padding:6px;font-size:18px}.level,.book-head{font-size:11px}
+  .statusbar{gap:3px 8px}.wallet{gap:7px}#search{width:135px}
+}
+@media(max-width:380px){.layout{grid-template-columns:1fr}}
+button,.statusbar button{background:#1d2030}
+.layout>section{display:flex;flex-direction:column;border:1px solid var(--line)}
+.layout .grid{flex:1;grid-template-rows:repeat(2,1fr)}
+.grid button{display:block;padding:clamp(8px,1.4vw,16px);border-radius:6px}
+.grid button span{line-height:1.55}
+#q:disabled,#a:disabled,.grid[data-locked="true"] :is(#q,#a):disabled{background-color:#16b4b1;color:#031719}
+#w:disabled,#s:disabled,.grid[data-locked="true"] :is(#w,#s):disabled{background-color:#e14b74;color:#210711}
+.grid[data-locked="true"] button:disabled kbd{background:transparent;color:inherit}
+.grid[data-locked="true"] button:enabled{box-shadow:none}
+.trade-tools{display:flex;gap:7px}.trade-tools button{height:38px}.cancel{flex:1;background:#222136}
+#manualLock{flex:none;color:var(--paper);background:#201c32}
+#manualLock[aria-pressed=true]{background:var(--paper);color:var(--ink)}
+#manualLock kbd,.statusbar kbd{margin-left:7px}
+.statusbar{background:#100f19;color:#d8d5e4;border-top:1px solid var(--line);padding:6px 10px}
+.statusbar button{color:var(--paper);border:1px solid var(--line)}
+select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg,transparent 50%,#c1bed8 50%),linear-gradient(135deg,#c1bed8 50%,transparent 50%);background-size:5px 5px;background-position:calc(100% - 18px) center,calc(100% - 13px) center;background-repeat:no-repeat}
+.statusbar button{display:inline-flex;align-items:center;justify-content:center;height:28px;line-height:1;padding:0 9px}
+.grid[data-locked="true"] button:enabled kbd{background:var(--ink);color:white;border-color:var(--ink)}
+.grid[data-locked="true"] button:enabled{box-shadow:inset 0 0 0 2px #ffffff75}
+.grid[data-locked="true"] button:disabled{box-shadow:inset 0 1px 0 #ffffff40}
+#manualLock{min-width:9em}
+#keyDialog{width:min(500px,94vw);max-height:85dvh;overflow:auto}
+.dialog-head,.profile-row{display:flex;align-items:center;gap:6px}
+.dialog-head{justify-content:space-between;margin-bottom:14px}.dialog-head h2{margin:0}
+.profile-row{padding:9px 0;border-top:1px solid var(--line);flex-wrap:wrap}
+.profile-row strong{flex:1;min-width:6em;overflow-wrap:anywhere}.profile-row button{font-size:12px}
+.profile-row button:disabled{opacity:.55}
+.profile-row[data-active=true] strong{color:var(--long)}
+#addProfile{width:100%;margin-top:10px;border:1px dashed var(--line);color:var(--paper)}
+#newProfile{margin-top:10px}
+#profileMessage:empty,#rateNotice:empty{display:none}
+</style>
+<main>
+<header><h1 id="symbol">—</h1><small>U 本位 · 实盘</small>
+<form id="contractForm"><input type="search" id="search" list="symbols" placeholder="搜索合约，如 BTC" aria-label="搜索永续合约" autocomplete="off"><datalist id="symbols"></datalist><button id="switch">切换</button></form></header>
+<dialog id="keyDialog" aria-labelledby="keyTitle"><div class="dialog-head"><h2 id="keyTitle">密钥配置</h2><button id="closeKeys" aria-label="关闭弹窗">×</button></div>
+<div id="profileList"></div><button id="addProfile">＋ 添加新配置</button>
+<form id="newProfile" autocomplete="off" hidden><label>配置名称<input id="profileName" maxlength="64" required></label>
+<label>API Key<input id="apiKey" required></label><label>API Secret<input id="apiSecret" type="password" autocomplete="new-password" required></label>
+<button>保存</button> <button type="button" id="cancelAdd">取消</button></form><p id="profileMessage" role="status"></p></dialog>
+<div class="wallet"><span title="含未实现盈亏">合约钱包权益 <strong id="equity">—</strong></span><span>钱包余额 <b id="balance">—</b></span></div>
+<div class="layout"><section><div class="settings">
+<label>委托挂价<select id="match"><option value="QUEUE">同向 1</option><option value="QUEUE_5">同向 5</option><option value="OPPONENT">对手 1</option><option value="OPPONENT_5">对手 5</option></select></label>
+<div><span class="lever-label" id="levLabel">合约杠杆</span>
+<div class="lever-buttons" role="group" aria-labelledby="levLabel">
+<button type="button" data-lev="1">无杠杆</button><button type="button" data-lev="5">5×</button><button type="button" data-lev="10" aria-pressed="true">10×</button><button type="button" data-lev="15">15×</button><button type="button" data-lev="20">20×</button>
+</div></div>
+<label class="qty-row" for="qty"><span class="qty-label"><span>每单数量（<span id="unit">—</span>）</span><small id="hint">回车锁定数量</small></span><input id="qty" inputmode="decimal" autocomplete="off" placeholder="输入数量" aria-describedby="hint"></label></div>
+<div class="grid">
+<button id="q" disabled>开多<kbd>Q</kbd><span></span></button><button class="short" id="w" disabled>开空<kbd>W</kbd><span></span></button>
+<button id="a" disabled>平多<kbd>A</kbd><span></span></button><button class="short" id="s" disabled>平空<kbd>S</kbd><span></span></button>
+</div>
+<div class="trade-tools"><button id="cancel" class="cancel">撤最近挂单<kbd>Space</kbd></button><button id="manualLock" aria-pressed="false"><span>锁定交易</span><kbd>L</kbd></button></div>
+
+<footer id="result" role="status"></footer>
+</section><aside aria-label="十档盘口"><div class="book-head"><span>档位</span><span>数量</span><span>价格</span></div><div class="book" id="asks"></div>
+<div class="mid"><div><small>最新成交</small><strong id="last">—</strong></div><div><small>标记价</small><b id="mark">—</b></div></div>
+<div class="book" id="bids"></div><small class="feed" id="feed"></small></aside></div>
+<section class="history"><h2>当前挂单 <small id="openSymbol"></small></h2>
+<div class="history-scroll"><table><thead><tr><th>下单时间</th><th>方向</th><th>委托量</th><th>成交量</th><th>委托价</th><th>成交均价</th><th>状态</th></tr></thead><tbody id="openOrders"></tbody></table></div>
+<small id="openStatus" role="status"></small></section><section class="history"><h2>历史订单 <small id="historySymbol"></small></h2>
+<div class="history-scroll"><table><thead><tr><th>下单时间</th><th>方向</th><th>委托量</th><th>成交量</th><th>委托价</th><th>成交均价</th><th>状态</th></tr></thead><tbody id="orders"></tbody></table></div>
+<small id="historyStatus" role="status"></small></section></main><footer class="statusbar"><span id="connection"></span><time id="walletTime">等待读取</time><span id="rateNotice" role="status"></span><span id="health" role="status"></span><span id="accountName">当前账户 无</span><button id="reload">刷新<kbd>R</kbd></button><button id="keys">密钥配置</button></footer>
+<script>
+const el=id=>document.getElementById(id), qty=el('qty'), token=location.hash.slice(1)||sessionStorage.panelToken;
+if(token)sessionStorage.panelToken=token;
+history.replaceState(null,'',location.pathname);
+let locked='', detail=null, busy=false, stateAt=0, bookAt=0, revision=0, timer, polling=false;
+let selection={symbol:'',base:'',version:-1}, symbols=[], loadingSymbols=null;
+const search=el('search');
+const searching=()=>Boolean(search.value.trim());
+const clean=n=>String(n).replace(/(\.\d*?[1-9])0+$|\.0+$/,'$1');
+let rateSource=null;
+async function api(path,data){
+  const r=await fetch('/'+path,{method:'POST',headers:{'Content-Type':'application/json','X-Panel':token},body:JSON.stringify({symbol:selection.symbol,version:selection.version,...data})});
+  const out=await r.json();if(!r.ok){
+    if(/(?:HTTP\s*(?:418|429)\b|-1003\b|too many requests)/i.test(out.error)){
+      rateSource=path;el('rateNotice').textContent='币安限流 · 请求被拒绝';throw Error('');
+    }
+    throw Error(out.error||'会话失效，请重新启动面板');
+  }
+  if(rateSource===path){rateSource=null;el('rateNotice').textContent=''}
+  return out;
+}
+let manualLocked=true, lockPending=false, lockRevision=0, refreshing=false;
+let walletAt=0, liveCloses=null, tradingReady=false;
+function showWallet(wallet){
+  if(!wallet||wallet.readAt===walletAt)return;
+  walletAt=wallet.readAt;
+  for(const key of ['balance','equity']){
+    el(key).textContent=Number(wallet[key]).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:4})+' '+wallet.unit;
+  }
+}
+function render(){
+  if(walletAt){
+    const stale=Date.now()-walletAt>75000;
+    el('walletTime').textContent=(stale?'账户更新延迟 · ':'账户更新 ')+new Date(walletAt).toLocaleTimeString();
+  }
+  document.querySelector('.grid').dataset.locked=String(Boolean(locked));
+  const lockButton=el('manualLock');
+  lockButton.disabled=busy||lockPending||!selection.symbol;
+  lockButton.setAttribute('aria-pressed',String(manualLocked));
+  lockButton.querySelector('span').textContent=manualLocked?'解锁交易':'锁定交易';
+  const guarded=manualLocked||lockPending;
+  const fresh=Date.now()-stateAt<75000 && Date.now()-bookAt<5000;
+  for(const k of 'qwas'){
+    const opening='qw'.includes(k);
+    const live=!opening&&Date.now()-bookAt<5000&&liveCloses?.[k];
+    const d=live||fresh&&detail?.[k];
+    const after=live?(locked&&Number(d.maximum)>0?(Math.min(Number(locked),Number(d.maximum))===Number(d.held)?'已清仓':d.cost):null):d?.after;
+    el(k).disabled=guarded||busy||!tradingReady||(opening&&currentLev!==targetLev)||searching()||!locked||!d||Number(d.maximum)<=0||(opening&&Number(locked)>Number(d.maximum));
+    el(k).querySelector('span').textContent=opening?'可开 '+(d?clean(d.maximum):'—')+' '+selection.base+'\n预计成本 '+(d?.after?clean(d.after):'—')+'\n预计强平 '+(d?.liq||'—'):
+      (k==='a'?'多仓 ':'空仓 ')+(d?clean(d.held):'—')+' '+selection.base+'\n可平 '+(d?clean(d.maximum):'—')+'\n成本价 '+(d?.cost?clean(d.cost):'—')+(after?' · 减仓后 '+clean(after):'');
+  }
+  el('switch').disabled=busy||!searching();search.disabled=busy;el('cancel').disabled=guarded||busy||!tradingReady||searching()||!selection.symbol;match.disabled=busy;for(const button of levButtons){
+    button.disabled=guarded||busy||!activeProfile||searching()||!selection.symbol||(maxLev>0&&Number(button.dataset.lev)>maxLev);
+    button.setAttribute('aria-pressed',String(button.dataset.lev===targetLev));
+  }
+  el('levLabel').textContent=currentLev&&currentLev!==targetLev?'合约杠杆 · 当前 '+currentLev+'×':'合约杠杆';
+}
+for(const side of ['asks','bids']){
+  for(let n=0;n<10;n++){
+    const i=side==='asks'?9-n:n, row=document.createElement('div'), tag=document.createElement('small'), price=document.createElement('b');
+    row.className='level '+(side==='asks'?'ask':'');tag.textContent=(side==='asks'?'卖':'买')+(i+1);price.id=side+i;
+    const size=document.createElement('span');size.id=side+'Qty'+i;row.append(tag,size,price);el(side).append(row);
+  }
+}
+function bookView(b){
+  const maxQty=Math.max(0,...(b.asksQty||[]).map(Number),...(b.bidsQty||[]).map(Number));
+  for(const side of ['asks','bids'])for(let i=0;i<10;i++){
+    const size=b[side+'Qty']?.[i], cell=el(side+'Qty'+i);
+    cell.textContent=size?clean(size):'—';
+    cell.parentElement.style.setProperty('--depth',(maxQty&&size?100*Number(size)/maxQty:0)+'%');
+    const p=el(side+i), val=b[side]?.[i]?clean(b[side][i]):'—';
+    if(p.textContent!==val)p.textContent=val;
+  }
+  for(const key of ['mark','last'])el(key).textContent=b[key]?clean(b[key]):'—';
+  el('last').title=b.lastTime?'最近成交 '+new Date(b.lastTime).toLocaleTimeString():'';
+  el('feed').textContent=b.source==='WS'?'实时盘口':b.source==='REST'?'REST 备用盘口':'等待盘口';
+}
+async function books(){
+  const version=selection.version, rev=revision, lockRev=lockRevision;
+  try{const b=await api('book',{qty:locked,mode:match.value});if(version===selection.version){if(ordersRevision!==null&&ordersRevision!==b.ordersRevision&&!orderRefreshTimer){
+      orderRefreshTimer=setTimeout(()=>{orderRefreshTimer=null;updateHistory()},400);
+    }
+    ordersRevision=b.ordersRevision;liveCloses=b.closes;tradingReady=b.tradingReady;if(!lockPending&&lockRevision===lockRev)manualLocked=b.locked;
+    if(rev===revision){detail=b.preview||null;stateAt=detail?Date.now():0}
+    el('connection').textContent=(activeProfile?(tradingReady?'交易 WS 已连接':'交易 WS 连接中'):'未启用账户')+' · WS Ping '+(b.pingMs==null?'—':b.pingMs+' ms')+(activeProfile?' · '+(b.privateReady?'账户推送已连接':'账户快照'):'');bookAt=b.bids?Date.now()-b.age:0;showWallet(b.wallet);bookView(b)}}
+  catch(e){if(version===selection.version){bookAt=0;liveCloses=null;tradingReady=false;el('connection').textContent='本地连接中断';bookView({})}}
+  render();setTimeout(books,100);
+}
+const match=el('match'), levButtons=document.querySelectorAll('[data-lev]');
+let currentLev='',targetLev='10',maxLev=0;
+async function setLeverage(value){
+  if(manualLocked||lockPending||busy||searching()||!selection.symbol)return;
+  targetLev=value;
+  if(currentLev===value){render();return}
+  busy=true;revision++;stateAt=0;render();el('result').textContent='正在设置 '+value+'× 杠杆…';
+  try{
+    const r=await api('leverage',{value});
+    currentLev=value;el('result').textContent=r.message;
+  }catch(e){currentLev='';el('result').textContent=e.message}
+  finally{busy=false;revision++;stateAt=0;render();refresh()}
+}
+for(const button of levButtons)button.onclick=()=>setLeverage(button.dataset.lev);
+match.onchange=()=>{revision++;detail=null;match.blur();render();refresh()};
+let forceQueued=false;
+async function refresh(force=false){
+  clearTimeout(timer);if(document.hidden)return;if(!activeProfile){el('health').textContent='请在密钥配置中添加并启用账户';return}if(polling){forceQueued||=force;return}
+  polling=true;const rev=revision,start=Date.now();
+  try{const x=await api('state',{qty:locked,mode:match.value,force});
+    if(rev===revision){detail=x.details;stateAt=start;currentLev=x.lev;maxLev=x.maxLev;
+      el('health').textContent='';}
+  }catch(e){if(rev===revision){stateAt=0;el('health').textContent=e.message}}
+  finally{polling=false;render();if(forceQueued){forceQueued=false;await refresh(true)}else timer=setTimeout(refresh,rev===revision?60000:0)}
+}
+qty.addEventListener('focus',()=>{if(locked){locked='';qty.value='';qty.readOnly=false;revision++;detail=null;el('hint').textContent='回车锁定数量';render()}});
+qty.addEventListener('keydown',e=>{
+  if(e.key!=='Enter'||e.isComposing)return;e.preventDefault();
+  const v=qty.value.trim();if(!/^\d{0,14}(\.\d{1,12})?$/.test(v)||!(Number(v)>0)){el('result').textContent='请输入有效正数';return}
+  locked=v;qty.readOnly=true;qty.blur();revision++;el('hint').textContent='已锁定 · 点击清空重填';render();
+  if(!manualLocked&&activeProfile&&currentLev!==targetLev)setLeverage(targetLev);else refresh();
+});
+function press(button){
+  const motion=!window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  button.animate([{transform:motion?'translateY(2px)':'none',filter:'brightness(.78)'},{transform:'none',filter:'brightness(1)'}],{duration:190});
+}
+async function act(k){
+  if(busy||el(k).disabled)return;
+  press(el(k));
+  busy=true;revision++;render();el('result').textContent='正在提交…';
+  const started=performance.now();
+  try{const r=await api('trade',{key:k,qty:locked,mode:match.value});
+    el('result').textContent=r.message+' · 操作耗时 '+Math.round(performance.now()-started)+' ms'}
+  catch(e){el('result').textContent=e.message}
+  finally{busy=false;liveCloses=null;stateAt=0;revision++;render();refresh();updateHistory()}
+}
+for(const k of ['q','w','a','s','cancel'])el(k).onclick=()=>act(k);
+document.addEventListener('keydown',e=>{
+  if(el('keyDialog').open||e.target.matches?.('input,select')||e.isComposing||e.altKey||e.metaKey||e.ctrlKey||e.shiftKey)return;
+  if(e.key==='l'||e.key==='r'){
+    e.preventDefault();if(!e.repeat)el(e.key==='l'?'manualLock':'reload').click();return;
+  }
+  const k=({' ':'cancel',q:'q',w:'w',a:'a',s:'s'})[e.key];
+  if(k){e.preventDefault();if(!e.repeat)act(k)}
+});
+const statuses={NEW:'已挂单',PARTIALLY_FILLED:'部分成交',FILLED:'已成交',CANCELED:'已撤销',EXPIRED:'已过期',EXPIRED_IN_MATCH:'已过期',REJECTED:'已拒绝'};
+let historyRequest=0,historyTimer,ordersRevision=null,orderRefreshTimer;
+function renderOrders(rows,active){
+    const body=document.createDocumentFragment();
+    for(const row of rows){
+      const tr=document.createElement('tr');
+      if(active||row.status==="FILLED"){
+        const side={'开多':'long-order','平多':'long-order','开空':'short-order','平空':'short-order'}[row.direction];
+        if(side)tr.classList.add(side);
+        if(row.direction.startsWith('平'))tr.classList.add('closing-order');
+      }
+      const cells=[new Date(row.time).toLocaleString('zh-CN',{hour12:false}),row.direction,
+        clean(row.quantity),clean(row.filled),Number(row.price)>0?clean(row.price):'—',
+        Number(row.average)>0?clean(row.average):'—',statuses[row.status]||row.status];
+      for(const value of cells){const td=document.createElement('td');td.textContent=value;tr.append(td)}
+      body.append(tr);
+    }
+    el(active?'openOrders':'orders').replaceChildren(body);el(active?'openStatus':'historyStatus').textContent=rows.length?'':(active?'暂无挂单':'暂无订单');
+}
+async function updateHistory(force=false){
+  clearTimeout(historyTimer);
+  if(document.hidden)return;
+  const request=++historyRequest;
+  if(!activeProfile){el('openStatus').textContent=el('historyStatus').textContent='尚未启用账户';return}
+  try{
+    const data=await api('history',{force});
+    if(request!==historyRequest)return;
+    renderOrders(data.open,true);renderOrders(data.history,false);if(data.warning)el('historyStatus').textContent=data.warning;
+  }catch(e){if(request===historyRequest)el('historyStatus').textContent=e.message?'历史订单更新失败 · '+e.message:''}
+  finally{if(request===historyRequest)historyTimer=setTimeout(updateHistory,60000)}
+}
+function installSelection(current){
+  ordersRevision=null;clearTimeout(orderRefreshTimer);orderRefreshTimer=null;
+  liveCloses=null;tradingReady=false;
+  walletAt=0;el('equity').textContent=el('balance').textContent='—';el('walletTime').textContent='等待读取';
+  activeProfile=current.profile||'';el('accountName').textContent='当前账户 '+(activeProfile||'无');selection=current;revision++;locked='';qty.value='';qty.readOnly=false;
+  currentLev='';targetLev='10';maxLev=0;detail=null;stateAt=bookAt=0;
+  el('symbol').textContent=current.symbol;document.title=current.symbol+' · SwiftTrade';
+  el('unit').textContent=current.base;el('hint').textContent='回车锁定数量';
+  el('health').textContent='正在读取 '+current.symbol+' 账户…';
+  el('openOrders').replaceChildren();el('openStatus').textContent='读取中…';el('openSymbol').textContent=current.symbol;
+  el('orders').replaceChildren();el('historySymbol').textContent=current.symbol;el('historyStatus').textContent='读取中…';
+  updateHistory();bookView({});render();
+}
+async function loadSymbols(force=false){
+  if(!loadingSymbols)loadingSymbols=api('contracts',{force}).then(x=>{
+    symbols=x.symbols;
+    el('symbols').replaceChildren(...symbols.map(s=>{const o=document.createElement('option');o.value=s;return o}));
+  }).finally(()=>{loadingSymbols=null});
+  return loadingSymbols;
+}
+search.onfocus=()=>loadSymbols().catch(e=>{el('result').textContent=e.message});
+search.oninput=render;
+search.onkeydown=e=>{if(e.key==='Escape'){search.value='';search.blur();render()}};
+el('contractForm').onsubmit=async e=>{
+  e.preventDefault();if(busy||!searching())return;
+  const term=search.value.trim().toUpperCase();busy=true;render();
+  try{
+    if(!symbols.length)await loadSymbols();
+    const matches=symbols.filter(s=>s.includes(term));
+    const target=symbols.includes(term)?term:(symbols.includes(term+'USDT')?term+'USDT':matches.length===1?matches[0]:null);
+    if(!target)throw Error(matches.length?'请选择列表中的完整合约':'没有匹配的在交易永续合约');
+    const current=await api('select',{target});
+    search.value='';search.blur();
+    if(current.version!==selection.version)installSelection(current);
+    el('result').textContent='当前合约 '+current.symbol;
+  }catch(e){el('result').textContent=e.message}
+  finally{busy=false;render();refresh()}
+};
+let activeProfile='', managing=false;
+const dialog=el('keyDialog'), newProfile=el('newProfile');
+let profileNames=[];
+function showAdd(show){
+  newProfile.reset();newProfile.hidden=!show;el('addProfile').hidden=show;
+  if(show)el('profileName').focus();
+}
+function actionButton(label,action,disabled=false){
+  const button=document.createElement('button');
+  button.type='button';button.textContent=label;button.disabled=disabled;button.onclick=action;
+  return button;
+}
+function renderProfiles(){
+  const list=el('profileList');list.replaceChildren();
+  if(!profileNames.length)list.textContent='暂无密钥配置';
+  for(const name of profileNames){
+    const row=document.createElement('div'), title=document.createElement('strong');
+    const active=name===activeProfile;
+    row.className='profile-row';row.dataset.active=String(active);
+    title.textContent=name+(active?' · 已启用':'');row.append(title);
+    row.append(actionButton(active?'关闭':'启动',()=>manage('use',{name:active?'':name})),
+      actionButton('改名',()=>{
+        renderProfiles();
+        const target=list.children[profileNames.indexOf(name)];
+        const input=document.createElement('input');input.value=name;input.maxLength=64;input.setAttribute('aria-label','新配置名称');
+        const save=()=>manage('rename',{name,newName:input.value.trim()});
+        target.replaceChildren(input,actionButton('保存',save),actionButton('取消',renderProfiles));
+        input.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();save()}};
+        input.focus();input.select();
+      }),actionButton('删除',()=>{if(confirm('删除配置「'+name+'」？'))manage('delete',{name})},active));
+    list.append(row);
+  }
+}
+async function manage(action,fields={}){
+  if(managing||busy)return;
+  managing=true;busy=true;render();el('profileList').inert=newProfile.inert=true;el('addProfile').disabled=true;
+  el('profileMessage').textContent='读取中…';
+  try{
+    const data=await api('profiles',{action,...fields});
+    activeProfile=data.active;profileNames=data.names;
+    if(data.current.version!==selection.version){installSelection(data.current);el('result').textContent='';refresh()}
+    el('accountName').textContent='当前账户 '+(activeProfile||'无');
+    if(action==='add')showAdd(false);
+    renderProfiles();el('profileMessage').textContent='';
+  }catch(e){el('profileMessage').textContent=e.message}
+  finally{managing=false;busy=false;render();el('profileList').inert=newProfile.inert=false;el('addProfile').disabled=false}
+}
+el('keys').onclick=()=>{if(!busy){el('profileList').replaceChildren();dialog.showModal();manage('list')}};
+el('closeKeys').onclick=()=>dialog.close();
+dialog.onclick=e=>{
+  const r=dialog.getBoundingClientRect();
+  if(e.target===dialog&&(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom))dialog.close();
+};
+dialog.onclose=()=>showAdd(false);
+el('addProfile').onclick=()=>showAdd(true);
+el('cancelAdd').onclick=()=>showAdd(false);
+newProfile.onsubmit=e=>{e.preventDefault();manage('add',{name:el('profileName').value.trim(),key:el('apiKey').value,secret:el('apiSecret').value})};
+el('manualLock').onclick=async()=>{
+  if(lockPending||busy)return;
+  press(el('manualLock'));++lockRevision;lockPending=true;render();
+  try{manualLocked=(await api('lock',{locked:!manualLocked})).locked}
+  catch(e){manualLocked=true;el('result').textContent=e.message}
+  finally{++lockRevision;lockPending=false;render()}
+};
+el('reload').onclick=async()=>{
+  if(refreshing)return;
+  press(el('reload'));refreshing=true;el('reload').disabled=true;
+  try{await Promise.all([refresh(true),updateHistory(true),loadSymbols(true)])}
+  catch(e){el('result').textContent=e.message}
+  finally{refreshing=false;el('reload').disabled=false}
+};
+function refreshCatalog(){if(!document.hidden)loadSymbols().catch(e=>{el('health').textContent=e.message})}
+async function init(){
+  try{installSelection(await api('current',{}));refresh();books();refreshCatalog();setInterval(refreshCatalog,60000)}
+  catch(e){el('health').textContent=e.message;setTimeout(init,1200)}
+}
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&selection.symbol){refresh();updateHistory()}});
+bookView({});render();init();setInterval(render,500);
+</script>
+</html>
