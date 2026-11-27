@@ -11,7 +11,7 @@ from uuid import uuid4
 from websockets.protocol import State
 from websockets.sync.client import connect
 
-from exchange import BASE, ExchangeError
+from exchange import BASE, ExchangeError, diagnostic
 
 TRADE_URL = "wss://ws-fapi.binance.com/ws-fapi/v1"
 
@@ -21,6 +21,8 @@ class TradeSocket:
         self.api = api
         self.lock = threading.Lock()
         self.ws = None
+        self.issue = None
+        self.rpc_issue = None
         self.stopped = threading.Event()
 
     @property
@@ -43,9 +45,11 @@ class TradeSocket:
                         if self.stopped.is_set():
                             ws.close()
                             return
+                        self.issue = None
                         self.ws = ws
                         delay = 2
-                except Exception:
+                except Exception as exc:
+                    self.issue = diagnostic(exc)
                     self.stopped.wait(delay)
                     delay = min(60, delay * 2)
             self.stopped.wait(.25)
@@ -65,14 +69,21 @@ class TradeSocket:
                     raise ValueError("响应序号不匹配")
                 if reply["status"] != 200:
                     error = reply["error"]
-                    raise ExchangeError(reply["status"], error["code"], error["msg"])
+                    retry_at = reply.get("retryAfter") or (error.get("data") or {}).get("retryAfter")
+                    retry_seconds = None
+                    if isinstance(retry_at, (int, float)) and retry_at >= 10**12:
+                        retry_seconds = max(0, round(retry_at / 1000 - time.time()))
+                    raise ExchangeError(reply["status"], error["code"], error["msg"], retry_seconds)
                 result = reply["result"]
                 if method in ("order.place", "order.cancel") and "orderId" not in result:
                     raise ValueError("响应缺少订单号")
+                self.rpc_issue = None
                 return result
-            except ExchangeError:
+            except ExchangeError as exc:
+                self.rpc_issue = diagnostic(exc)
                 raise
-            except Exception:
+            except Exception as exc:
+                self.issue = diagnostic(exc)
                 ws, self.ws = self.ws, None
                 try:
                     ws.close()
@@ -108,6 +119,7 @@ class UserStream:
                 key = self.listen_key()
                 url = "wss://fstream.binance.com/private/ws/" + quote(key, safe="")
                 with connect(url, open_timeout=6, close_timeout=1) as ws:
+                    self.api.report("账户推送")
                     self.on_connection(True)
                     delay = 1
                     renewal = time.monotonic() + 1800
@@ -128,10 +140,12 @@ class UserStream:
                     error = json.loads(exc.read())
                 except ValueError:
                     error = {}
+                self.api.report("账户推送", ExchangeError(exc.code, error.get("code"), error.get("msg", ""), exc.headers.get("Retry-After")))
                 if exc.code in (401, 403, 418, 429):
-                    delay = max(delay, int(exc.headers.get("Retry-After", "60")))
-            except Exception:
-                pass
+                    retry = exc.headers.get("Retry-After", "")
+                    delay = max(delay, int(retry) if retry.isdigit() else 60)
+            except Exception as exc:
+                self.api.report("账户推送", exc)
             finally:
                 self.on_connection(False)
             self.stopped.wait(delay)

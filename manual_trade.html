@@ -120,6 +120,7 @@ select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg
 #addProfile{width:100%;margin-top:10px;border:1px dashed var(--line);color:var(--paper)}
 #newProfile{margin-top:10px}
 #profileMessage:empty,#rateNotice:empty{display:none}
+#rateNotice{white-space:pre-line;overflow-wrap:anywhere;color:#ffb7c8;max-height:8em;overflow:auto}
 </style>
 <main>
 <header><h1 id="symbol">—</h1><small>U 本位 · 实盘</small>
@@ -161,16 +162,36 @@ let selection={symbol:'',base:'',version:-1}, symbols=[], loadingSymbols=null;
 const search=el('search');
 const searching=()=>Boolean(search.value.trim());
 const clean=n=>String(n).replace(/(\.\d*?[1-9])0+$|\.0+$/,'$1');
-let rateSource=null;
+let channelIssues={}, requestIssues={};
+const requestLabels={profiles:'密钥验证',trade:'交易请求',state:'账户查询',history:'订单查询',contracts:'合约目录',leverage:'杠杆设置',select:'切换合约'};
+function renderIssues(){
+  const groups=new Map();
+  for(const [source,error] of Object.entries({...requestIssues,...channelIssues})){
+    const codes=[error.status&&'HTTP '+error.status,error.code].filter(Boolean).join(' / ');
+    let text=error.reason+(codes?'（'+codes+'）':'');
+    if(error.reason==='IP 被封禁'){
+      if(error.until){
+        const seconds=Math.ceil((error.until-Date.now())/1000);
+        text+=' · 预计解封 '+new Date(error.until).toLocaleString('zh-CN',{hour12:false,timeZoneName:'short'})+
+          (seconds>0?' · 剩余 '+Math.floor(seconds/3600)+'时 '+Math.floor(seconds%3600/60)+'分 '+seconds%60+'秒':' · 已到预计时间，待接口确认');
+      }else text+=' · 币安未提供解封时间';
+    }
+    if(!groups.has(text))groups.set(text,[]);
+    groups.get(text).push(source);
+  }
+  const message=Array.from(groups,([text,sources])=>sources.join('、')+' · '+text).join('\n');
+  if(el('rateNotice').textContent!==message)el('rateNotice').textContent=message;
+}
 async function api(path,data){
   const r=await fetch('/'+path,{method:'POST',headers:{'Content-Type':'application/json','X-Panel':token},body:JSON.stringify({symbol:selection.symbol,version:selection.version,...data})});
   const out=await r.json();if(!r.ok){
-    if(/(?:HTTP\s*(?:418|429)\b|-1003\b|too many requests)/i.test(out.error)){
-      rateSource=path;el('rateNotice').textContent='币安限流 · 请求被拒绝';throw Error('');
+    if(out.issue){
+      requestIssues[requestLabels[path]||path]=out.issue;renderIssues();
+      if([401,403,418,429,451].includes(out.issue.status)||[-1003,-2015,-1021,-1022].includes(out.issue.code))throw Error('');
     }
     throw Error(out.error||'会话失效，请重新启动面板');
   }
-  if(rateSource===path){rateSource=null;el('rateNotice').textContent=''}
+  if(path!=='book')delete requestIssues[requestLabels[path]||path];
   return out;
 }
 let manualLocked=true, lockPending=false, lockRevision=0, refreshing=false;
@@ -231,9 +252,10 @@ function bookView(b){
 }
 async function books(){
   const version=selection.version, rev=revision, lockRev=lockRevision;
-  try{const b=await api('book',{qty:locked,mode:match.value});if(version===selection.version){if(ordersRevision!==null&&ordersRevision!==b.ordersRevision&&!orderRefreshTimer){
+  try{const b=await api('book',{qty:locked,mode:match.value});if(version===selection.version){if(ordersRevision!==b.ordersRevision&&!orderRefreshTimer){
       orderRefreshTimer=setTimeout(()=>{orderRefreshTimer=null;updateHistory()},400);
     }
+    channelIssues=b.issues||{};renderIssues();
     ordersRevision=b.ordersRevision;liveCloses=b.closes;tradingReady=b.tradingReady;if(!lockPending&&lockRevision===lockRev)manualLocked=b.locked;
     if(rev===revision){detail=b.preview||null;stateAt=detail?Date.now():0}
     el('connection').textContent=(activeProfile?(tradingReady?'交易 WS 已连接':'交易 WS 连接中'):'未启用账户')+' · WS Ping '+(b.pingMs==null?'—':b.pingMs+' ms')+(activeProfile?' · '+(b.privateReady?'账户推送已连接':'账户快照'):'');bookAt=b.bids?Date.now()-b.age:0;showWallet(b.wallet);bookView(b)}}
@@ -296,7 +318,7 @@ document.addEventListener('keydown',e=>{
   if(k){e.preventDefault();if(!e.repeat)act(k)}
 });
 const statuses={NEW:'已挂单',PARTIALLY_FILLED:'部分成交',FILLED:'已成交',CANCELED:'已撤销',EXPIRED:'已过期',EXPIRED_IN_MATCH:'已过期',REJECTED:'已拒绝'};
-let historyRequest=0,historyTimer,ordersRevision=null,orderRefreshTimer;
+let historyRequest=0,ordersRevision=null,orderRefreshTimer;
 function renderOrders(rows,active){
     const body=document.createDocumentFragment();
     for(const row of rows){
@@ -315,7 +337,6 @@ function renderOrders(rows,active){
     el(active?'openOrders':'orders').replaceChildren(body);el(active?'openStatus':'historyStatus').textContent=rows.length?'':(active?'暂无挂单':'暂无订单');
 }
 async function updateHistory(force=false){
-  clearTimeout(historyTimer);
   if(document.hidden)return;
   const request=++historyRequest;
   if(!activeProfile){el('openStatus').textContent=el('historyStatus').textContent='尚未启用账户';return}
@@ -324,9 +345,9 @@ async function updateHistory(force=false){
     if(request!==historyRequest)return;
     renderOrders(data.open,true);renderOrders(data.history,false);if(data.warning)el('historyStatus').textContent=data.warning;
   }catch(e){if(request===historyRequest)el('historyStatus').textContent=e.message?'历史订单更新失败 · '+e.message:''}
-  finally{if(request===historyRequest)historyTimer=setTimeout(updateHistory,60000)}
 }
 function installSelection(current){
+  channelIssues={};requestIssues={};renderIssues();
   ordersRevision=null;clearTimeout(orderRefreshTimer);orderRefreshTimer=null;
   liveCloses=null;tradingReady=false;
   walletAt=0;el('equity').textContent=el('balance').textContent='—';el('walletTime').textContent='等待读取';

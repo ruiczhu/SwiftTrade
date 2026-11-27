@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
 
-from exchange import Binance, ExchangeError
+from exchange import Binance, ExchangeError, diagnostic
 from manual_market import Market
 from profiles import Profiles
 from trade_socket import TradeSocket, UserStream, LivePositions
@@ -113,11 +113,11 @@ class Panel:
         self.market = Market(api, symbol)
         self.live = LivePositions(symbol)
         self.orders_revision = 0
-        self.order_pushes = {}
         self.orders_lock = threading.Lock()
         self.history_lock = threading.Lock()
         self.order_cache = {}
-        self.history_due = 0
+        self.history_sync = threading.Event()
+        self.history_sync.set()
         self.history_warning = ""
         self.latest_ack = 0
         self.wallet = None
@@ -293,7 +293,11 @@ class Panel:
                     raise ValueError("没有本工具可撤的挂单")
                 order = max(own, key=lambda o: int(o["orderId"]))
                 try:
-                    self.api.cancel(self.symbol, order["clientOrderId"])
+                    receipt = self.api.cancel(self.symbol, order["clientOrderId"])
+                    if isinstance(receipt, dict) and receipt.get("status") == "CANCELED":
+                        stamp = receipt.get("updateTime") or int(time.time() * 1000)
+                        with self.orders_lock:
+                            self.record_order({"time": stamp, **receipt}, stamp)
                 finally:
                     self.live.invalidate()
                 return f"已撤单 #{order['orderId']}"
@@ -336,6 +340,12 @@ class Panel:
                     raise ValueError(f"委托状态待核对 {cid}，请查看币安订单记录") from None
                 raise
             self.latest_ack = int(result["orderId"])
+            stamp = result.get("updateTime") or int(time.time() * 1000)
+            raw = dict(time=stamp, side=side, positionSide=leg, origQty=str(qty),
+                       price="0", avgPrice="0", executedQty="0", status="NEW")
+            raw.update(result)
+            with self.orders_lock:
+                self.record_order(raw, stamp, ack=True)
             if key in "as":
                 self.live.invalidate()
             return f"已提交 {qty} · {MODES[mode]} · #{result['orderId']}"
@@ -359,41 +369,58 @@ class Panel:
         o = event["o"]
         raw = dict(orderId=o["i"], time=o.get("T", event["T"]), side=o["S"], positionSide=o["ps"],
                    origQty=o["q"], executedQty=o["z"], price=o["p"], avgPrice=o["ap"], status=o["X"])
-        row = self.order_rows([raw])[0]
         with self.orders_lock:
-            self.order_pushes[row["id"]] = (event["T"], row)
-            self.orders_revision += 1
+            self.record_order(raw, event["T"])
+
+    def record_order(self, raw, stamp, ack=False):
+        # Called under orders_lock. An accepted order may already have filled.
+        row = self.order_rows([raw])[0]
+        key = row["id"]
+        previous = self.order_cache.get(key)
+        working = ("NEW", "PARTIALLY_FILLED")
+        if previous:
+            old_stamp, old = previous
+            if ack or (old["status"] not in working and row["status"] in working):
+                return
+            if old_stamp > stamp or D(row["filled"]) < D(old["filled"]):
+                return
+            row["time"] = min(old["time"], row["time"])
+        # A minimal ACK has no exchange timestamp. The first exchange update wins.
+        self.order_cache[key] = (0 if ack and row["status"] == "NEW" else stamp, row)
+        self.orders_revision += 1
+        if row["status"] not in working:
+            finished = sorted((r for _, r in self.order_cache.values() if r["status"] not in working),
+                              key=lambda r: (r["time"], int(r["id"])), reverse=True)
+            for expired in finished[20:]:
+                self.order_cache.pop(expired["id"])
 
     def order_lists(self, connected, force=False):
         with self.history_lock:
-            if force or time.monotonic() >= self.history_due:
+            if force or self.history_sync.is_set():
+                self.history_sync.clear()
+                with self.orders_lock:
+                    before = self.order_cache.copy()
                 try:
                     orders = self.private("/fapi/v1/allOrders", symbol=self.symbol, limit=20)
                     opens = self.private("/fapi/v1/openOrders", symbol=self.symbol)
-                    cache = {}
-                    for o in orders + opens:
-                        row = self.order_rows([o])[0]
-                        cache[row["id"]] = (o.get("updateTime", o["time"]), row)
-                    self.order_cache = cache
+                    seen = {str(o["orderId"]) for o in orders + opens}
                     with self.orders_lock:
-                        self.order_pushes = {k:v for k,v in self.order_pushes.items()
-                                             if k not in cache or v[0] > cache[k][0]}
+                        for key, value in before.items():
+                            if key not in seen and self.order_cache.get(key) is value:
+                                del self.order_cache[key]
+                        for order in orders + opens:
+                            self.record_order(order, order.get("updateTime", order["time"]))
                     self.history_warning = ""
-                    self.history_due = time.monotonic() + 60
                 except (ConnectionError, ExchangeError) as exc:
                     auth = isinstance(exc, ExchangeError) and exc.code == -2015
                     self.history_warning = ("历史快照鉴权失败（-2015），请核对权限和出口 IP 白名单"
-                                            if auth else "历史快照暂未同步")
-                    self.history_due = time.monotonic() + 60
-            merged = self.order_cache.copy()
+                                            if auth else "订单快照未同步，可按 R 重试")
             with self.orders_lock:
-                for k,(stamp,row) in self.order_pushes.items():
-                    if k not in merged or stamp >= merged[k][0]:
-                        merged[k] = (stamp,row)
-            rows = sorted((item[1] for item in merged.values()),key=lambda r:(r["time"],int(r["id"])),reverse=True)
-            working = ("NEW","PARTIALLY_FILLED")
+                rows = sorted((row for _, row in self.order_cache.values()),
+                              key=lambda r: (r["time"], int(r["id"])), reverse=True)
+            working = ("NEW", "PARTIALLY_FILLED")
             return dict(open=[r for r in rows if r["status"] in working],
-                        history=[r for r in rows if r["status"] not in working][:20],warning=self.history_warning)
+                        history=[r for r in rows if r["status"] not in working][:20], warning=self.history_warning)
 
     def overview(self, value, mode="QUEUE", force=False):
         state = self.state
@@ -443,7 +470,10 @@ class ContractSession:
             self.connected = connected
             self.active[1].live.connection(connected)
             if connected:
-                self.active[1].history_due = 0
+                panel = self.active[1]
+                with panel.orders_lock:
+                    panel.history_sync.set()
+                    panel.orders_revision += 1
 
     def event(self, event):
         with self.stream_lock:
@@ -619,6 +649,12 @@ def main():
                         data = panel.overview(payload.get("qty"), payload.get("mode","QUEUE"), payload.get("force") is True)
                     else:
                         data = panel.market.snapshot()
+                        data["issues"].update(panel.api.diagnostics())
+                        for label, channel in (("交易 WS", panel.api.trading), ("账户 WS", panel.api.account_socket)):
+                            if channel.issue:
+                                data["issues"][label] = channel.issue
+                            if channel.rpc_issue:
+                                data["issues"][label + " 请求"] = channel.rpc_issue
                         data.update(locked=manual_lock, wallet=panel.wallet, closes=panel.close_details(),
                                     ordersRevision=panel.orders_revision, pingMs=panel.api.trading.ping_ms,
                                     tradingReady=bool(panel.api.key) and panel.api.trading.ready, privateReady=session.connected)
@@ -630,7 +666,9 @@ def main():
                             data["preview"] = panel.streamed_preview(state, data, payload.get("qty"), mode)
                 else:
                     return self.reply(404, {})
-            except (ValueError, ConnectionError, ExchangeError) as exc:
+            except ExchangeError as exc:
+                return self.reply(400, dict(error=str(exc), issue=diagnostic(exc)))
+            except (ValueError, ConnectionError) as exc:
                 return self.reply(400, dict(error=str(exc)))
             except Exception:
                 return self.reply(500, dict(error="接口数据异常，请检查连接和合约配置"))
