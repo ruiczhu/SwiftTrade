@@ -133,8 +133,30 @@ select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg
 @media(max-width:620px){.size-stop{gap:4px}.stop-row button{padding-inline:5px}.stop-row input{max-width:65px}.layout{grid-template-columns: minmax(0,1fr) minmax(145px,32%)}}
 @media(max-width:500px){.layout{grid-template-columns:1fr}}#lights [data-on=up]::before{color:#08d9d6}#lights [data-on=down]::before{color:#ff2f63}#lights [data-on=risk]::before{color:#ffc356}
 #helpTip{position:fixed;z-index:1000;pointer-events:none;max-width:min(330px,calc(100vw - 16px));border:1px solid #575269;border-radius:6px;padding:8px 11px;background:#191723;color:#f2edf9;font-size:12px;line-height:1.55;box-shadow:0 4px 16px #0008}
+@property --sweep-angle{syntax:"<angle>";inherits:false;initial-value:0deg}
+#lights{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;background:none;padding:0;margin:8px 0 0}
+#lights small{position:relative;display:block;padding:6px 8px;border:1px solid #333748;border-radius:6px;background:#161923;font-weight:650;transition:background-color .4s,border-color .4s,color .4s}
+#lights small::before{font-size:10px;margin-right:5px}
+[data-tone=up]{--signal:#08d9d6}[data-tone=down]{--signal:#ff2f63}[data-tone=risk]{--signal:#ffc356}
+#lights small[data-on]:not([data-on=""]){color:var(--signal);border-color:var(--signal);background:color-mix(in srgb,var(--signal) 16%,#10121a)}
+#marketAlert{position:fixed;inset:0;pointer-events:none;z-index:900;border-radius:10px}
+
+#marketAlert.sweep::before,#lights .sweep::before{pointer-events:none}
+#marketAlert.sweep::before{content:"";position:absolute;inset:0;border-radius:inherit;
+ box-shadow:inset 0 0 9px color-mix(in srgb,var(--signal) 35%,white),inset 0 0 28px var(--signal),inset 0 0 58px color-mix(in srgb,var(--signal) 70%,transparent);
+ animation:edge-impact 1.1s linear both}
+#marketAlert.sweep::after,#lights .sweep::after{content:"";position:absolute;inset:0;border-radius:inherit;padding:3px;pointer-events:none;
+ background:conic-gradient(from var(--sweep-angle),var(--signal),color-mix(in srgb,var(--signal) 46%,white) 65deg,#fff 96deg,var(--signal) 135deg,color-mix(in srgb,var(--signal) 52%,transparent) 235deg,var(--signal));
+ mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);mask-composite:exclude;animation:market-sweep 1.1s linear both}
+#marketAlert.sweep::after{padding:0;--halo:clamp(28px,5vmin,60px);
+ mask:linear-gradient(to bottom,#000a,transparent var(--halo)),linear-gradient(to top,#000a,transparent var(--halo)),linear-gradient(to right,#000a,transparent var(--halo)),linear-gradient(to left,#000a,transparent var(--halo));mask-composite:add}
+#lights small.sweep{animation:card-impact 1.1s ease-out both}
+@keyframes edge-impact{0%{opacity:.22}12%,22%{opacity:1}55%{opacity:.55}100%{opacity:0}}
+@keyframes market-sweep{0%{--sweep-angle:0deg;opacity:.65}20%{opacity:1}68%{opacity:1}100%{--sweep-angle:270deg;opacity:0}}
+@keyframes card-impact{0%,16%{background:color-mix(in srgb,var(--signal) 60%,white);color:#101018}100%{}}
+@media(prefers-reduced-motion:reduce){#lights small.sweep,#marketAlert.sweep::before{animation:none}#marketAlert.sweep::before{display:none}#marketAlert.sweep::after,#lights .sweep::after{animation:none;mask:none;background:none;border:3px solid var(--signal)}}
 </style>
-<main>
+<div id="marketAlert" aria-hidden="true"></div><main>
 <header><h1><button id="symbol" aria-label="选择合约" aria-haspopup="dialog">—</button></h1><small>U 本位 · 实盘</small>
 <dialog id="picker" aria-label="选择合约"><form id="contractForm"><input id="search" type="search" placeholder="搜索合约，如 BTC" aria-label="搜索合约" autocomplete="off"><button type="button" id="dismissPicker" aria-label="关闭">×</button></form><div id="symbols"></div></dialog></header>
 <dialog id="keyDialog" aria-labelledby="keyTitle"><div class="dialog-head"><h2 id="keyTitle">密钥配置</h2><button id="closeKeys" aria-label="关闭弹窗">×</button></div>
@@ -143,6 +165,7 @@ select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg
 <label>API Key<input id="apiKey" required></label><label>API Secret<input id="apiSecret" type="password" autocomplete="new-password" required></label>
 <button id="saveProfile">保存</button> <button type="button" id="cancelAdd">取消</button></form><p id="profileMessage" role="status"></p></dialog>
 <div class="wallet"><span title="含未实现盈亏">合约钱包权益 <strong id="equity">—</strong></span><span>钱包余额 <b id="balance">—</b></span></div>
+<div id="lights" aria-label="行情指标"><small id="move"></small><small id="flow"></small><small id="slip"></small></div>
 <div class="layout"><section><div class="settings">
 <label>委托挂价<select id="match"><option value="QUEUE">同向 1</option><option value="QUEUE_5">同向 5</option><option value="OPPONENT">对手 1</option><option value="OPPONENT_5">对手 5</option></select></label>
 <div><span class="lever-label" id="levLabel">合约杠杆</span>
@@ -158,7 +181,7 @@ select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg
 <div class="trade-tools"><button id="cancel" class="cancel">撤最近挂单<kbd>Space</kbd></button><button id="flatten">⏻ 双向全平</button><button id="manualLock" aria-pressed="false"><span>锁定交易</span><kbd>L</kbd></button></div>
 
 <footer id="result" role="status"></footer>
-</section><aside aria-label="十档盘口"><div id="lights"><small id="move"></small><small id="flow"></small><small id="slip"></small></div><div class="book-head"><span>档位</span><span>数量</span><span>价格</span></div><div class="book" id="asks"></div>
+</section><aside aria-label="十档盘口"><div class="book-head"><span>档位</span><span>数量</span><span>价格</span></div><div class="book" id="asks"></div>
 <div class="mid"><div><small>最新成交</small><strong id="last">—</strong></div><div><small>标记价</small><b id="mark">—</b></div></div>
 <div class="book" id="bids"></div><small class="feed" id="feed"></small></aside></div>
 <section class="history"><h2>当前挂单 <small id="openSymbol"></small></h2>
@@ -264,27 +287,49 @@ for(const side of ['asks','bids']){
     const size=document.createElement('span');size.id=side+'Qty'+i;row.append(tag,size,price);el(side).append(row);
   }
 }
+const sweepTimers=new Map();
+function sweep(node,tone){
+  node.dataset.tone=tone;
+  clearTimeout(sweepTimers.get(node));
+  node.classList.remove('sweep');
+  void node.offsetWidth;
+  node.classList.add('sweep');
+  sweepTimers.set(node,setTimeout(()=>{node.classList.remove('sweep');sweepTimers.delete(node)},1100));
+}
 function showLights(b){
+  const triggered=[];
   const x=b.bids&&b.lights, ready=x&&!Object.keys(b.issues||{}).some(k=>['十档盘口','成交及标记价'].includes(k));
   function lamp(id,text,score,direction){
     const node=el(id),threshold=node.dataset.on===direction ? .8 : 1;
-    node.textContent=text;node.dataset.on=score>=threshold?direction:'';
+    const previous=node.dataset.on,next=score>=threshold?direction:'';
+    if(node.textContent!==text)node.textContent=text;
+    node.dataset.on=next;
+    if(next&&next!==previous&&!document.hidden){sweep(node,next);triggered.push(next)}
   }
   el('move').dataset.limit=ready&&x.limit?x.limit.toFixed(3)+'%':'等待有效样本';
   lamp('move',ready?'3秒 '+x.change.toFixed(2)+'%':'3秒 —',ready&&x.limit?Math.abs(x.change)/x.limit:0,x?.change>=0?'up':'down');
   const buy=ready?x.buy:null, share=Math.max(buy,1-buy);
   lamp('flow',buy==null?'主买卖 —':(buy>=.5?'主买 ':'主卖 ')+Math.round(100*share)+'%',
        buy==null?0:Math.min(x.volumeRatio/2,share/.75),buy>=.5?'up':'down');
-  const parts=[];let risk=0;
-  for(const [key,side,label] of [['a','bids','平多'],['s','asks','平空']]){
-    const held=Number((b.closes||b.preview)?.[key]?.held);
+  const positions=b.closes||b.preview;
+  const flat=Number(positions?.a?.held)===0&&Number(positions?.s?.held)===0;
+  const reference=flat&&Number(locked)>0;
+  const slips=[];let risk=0;
+  for(const [key,side] of [['a','bids'],['s','asks']]){
+    const held=Number(reference?locked:positions?.[key]?.held);
     if(!(held>0)||!b[side]?.length)continue;
     let left=held,total=0;
     for(const [i,p] of b[side].entries()){const fill=Math.min(left,Number(b[side+'Qty'][i]));total+=fill*Number(p);left-=fill}
     const thin=left>held*1e-10, cost=Math.abs(100*(total/held/Number(b[side][0])-1));
-    risk=Math.max(risk,thin?2:cost/.1);parts.push(label+' '+(thin?'十档不足':cost.toFixed(2)+'%'));
+    slips.push((key==='a'?(reference?'卖 ':'平多 '):(reference?'买 ':'平空 '))+(thin?'十档不足':cost.toFixed(2)+'%'));
+    risk=Math.max(risk,thin?2:cost/.1);
   }
-  lamp('slip','滑点 '+(parts.join(' / ')||'—'),risk,'risk');
+  lamp('slip',(reference?'参考滑点 ':'滑点 ')+(slips.join(' / ')||(flat?'· 无持仓':'—')),risk,'risk');
+  if(triggered.length){
+    const edge=el('marketAlert');
+    if(!sweepTimers.has(edge))sweep(edge,triggered.includes('risk')?'risk':triggered[0]);
+    else if(triggered.includes('risk'))edge.dataset.tone='risk';
+  }
 }
 function bookView(b){
   showLights(b);
@@ -400,6 +445,8 @@ async function updateHistory(force=false){
   }catch(e){if(request===historyRequest)el('historyStatus').textContent=e.message?'历史订单更新失败 · '+e.message:''}
 }
 function installSelection(current){
+  for(const [node,timer] of sweepTimers){clearTimeout(timer);node.classList.remove('sweep')}
+  sweepTimers.clear();
   disarm();stopState={};endStopEdit();
   channelIssues={};requestIssues={};renderIssues();
   ordersRevision=null;clearTimeout(orderRefreshTimer);orderRefreshTimer=null;
@@ -578,7 +625,7 @@ const helpText={
   closeKeys:'关闭密钥配置窗口。',addProfile:'展开新配置表单，填写名称、API Key 和 API Secret。',
   cancelAdd:'放弃本次填写，收起新配置表单。',saveProfile:'保存到本机。要用于交易，请再点击该配置的「启动」。',
   flow:'最近 3 秒主动成交额占比。主买亮青、主卖亮红：同侧占比 ≥75%，且总成交额 ≥近期同长度均值的 2 倍。亮起后，同侧占比低于 60% 或成交额低于 1.6 倍时熄灭。',
-  slip:'按当前仓位估算市价平仓均价相对最优报价的偏差。任一方向 ≥0.10%，或十档不足，亮琥珀灯。深度足够且各方向均低于 0.08% 时熄灭。无可用仓位或盘口显示 —。'
+  slip:'按当前仓位估算市价平仓均价相对最优报价的偏差。任一方向 ≥0.10%，或十档不足，亮琥珀灯。深度足够且各方向均低于 0.08% 时熄灭。空仓时按锁定的每单数量展示买卖两侧参考滑点；没有锁定数量时显示无持仓，数据不足时显示 —。'
 };
 const profileHelp={'启动':'验证并切换到该密钥配置。','关闭':'停用当前账户，断开该账户的交易连接。','改名':'编辑此配置在本机的显示名称。','删除':'删除本机保存的这组密钥，需要先停用。','保存':'保存新的配置名称。','取消':'放弃改名。'};
 function helpFor(node){
