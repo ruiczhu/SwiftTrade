@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from exchange import Binance, ExchangeError, diagnostic
 from manual_market import Market
+from protection import Protection
 from profiles import Profiles
 from trade_socket import TradeSocket, UserStream, LivePositions
 
@@ -31,6 +32,12 @@ class ManualExchange(Binance):
         super().__init__(pair)
         self.trading = TradeSocket(self)
         self.account_socket = TradeSocket(self)
+
+    def price_tick(self, symbol):
+        if symbol not in getattr(self, "ticks", {}):
+            self.ticks = {s["symbol"]: D(f["tickSize"]) for s in self.call("/fapi/v1/exchangeInfo")["symbols"]
+                          for f in s["filters"] if f["filterType"] == "PRICE_FILTER"}
+        return self.ticks[symbol]
 
     def write(self, method, params):
         return self.trading.request({"POST": "order.place", "DELETE": "order.cancel"}[method], params)
@@ -83,7 +90,7 @@ def liquidation(state, leg, qty, price):
     if excess(safe) <= 0:
         return "保证金不足"
     danger = D(0)
-    if sign < 0 or excess(danger) > 0:
+    if excess(danger) > 0:
         danger = price * 2
         for _ in range(24):
             if excess(danger) <= 0:
@@ -278,6 +285,52 @@ class Panel:
                                 cost=legs[leg][1] if held else None)
         return details
 
+    def flatten(self, protection):
+        symbol = self.symbol
+        def positions():
+            return [p for p in self.api.account_socket.request("v2/account.position",dict(symbol=symbol))
+                    if D(p["positionAmt"])]
+        def opening(order):
+            return (order["side"],order["positionSide"]) in (("BUY","LONG"),("SELL","SHORT"))
+        def ordinary():
+            return self.private("/fapi/v1/openOrders",symbol=symbol)
+        with protection.operation:
+            self.settings()
+            if self.unknown:
+                raise ValueError("有待核对委托，请先核实")
+            try:
+                for o in protection.algos(symbol):
+                    if opening(o):
+                        protection.cancel(o)
+                for o in ordinary():
+                    self.api.cancel(symbol,o["clientOrderId"])
+                errors = []
+                for p in positions():
+                    leg = p["positionSide"]
+                    if leg not in ("LONG","SHORT"):
+                        raise ValueError("需要双向持仓模式")
+                    cid = PREFIX + uuid4().hex[:26]
+                    try:
+                        self.api.write("POST",dict(symbol=symbol,side="SELL" if leg=="LONG" else "BUY",
+                                       positionSide=leg,type="MARKET",quantity=format(abs(D(p["positionAmt"])),"f"),
+                                       newClientOrderId=cid,newOrderRespType="RESULT"))
+                    except (ConnectionError, ExchangeError, ValueError) as exc:
+                        errors.append(f"{leg} · {exc}")
+                        if isinstance(exc, ConnectionError) or (isinstance(exc, ExchangeError) and
+                                (exc.status >= 500 or exc.code in (-1006,-1007))):
+                            self.unknown = cid
+                            break
+                remaining = positions()
+                if remaining or errors:
+                    return "退出待核对 · "+ " / ".join([p["positionSide"]+" "+p["positionAmt"] for p in remaining]+errors)
+                if ordinary() or any(opening(o) for o in protection.algos(symbol)):
+                    return "退出待核对 · 仍有挂单"
+                return "已全平"
+            finally:
+                self.live.invalidate()
+                self.last_action = time.monotonic()
+                protection.notify(symbol)
+
     def trade(self, key, value, mode="QUEUE"):
         if not self.lock.acquire(False):
             raise ValueError("上一操作处理中")
@@ -438,6 +491,9 @@ class Panel:
             entry = D(position["entryPrice"]) if position else D(0)
             if held:
                 item["cost"] = format(entry, "f")
+                reference = position.get("liquidationPrice")
+                if not risk_pending and reference and D(reference) > 0:
+                    item["currentLiq"] = reference
             if key in "as" and qty and maximum > 0:
                 item["after"] = "已清仓" if min(qty, maximum) == held else item["cost"]
             if key in "qw" and qty:
@@ -462,6 +518,7 @@ class ContractSession:
         self.catalog = {}
         self.catalog_time = 0
         self.pending = {}
+        self.protection = None
         self.stream_lock = threading.Lock()
         self.connected = False
 
@@ -470,6 +527,8 @@ class ContractSession:
             self.connected = connected
             self.active[1].live.connection(connected)
             if connected:
+                if self.protection:
+                    self.protection.notify()
                 panel = self.active[1]
                 with panel.orders_lock:
                     panel.history_sync.set()
@@ -479,6 +538,8 @@ class ContractSession:
         with self.stream_lock:
             panel = self.active[1]
             panel.live.event(event)
+            if self.protection:
+                self.protection.event(event)
             if event.get("e") == "ORDER_TRADE_UPDATE" and event["o"]["s"] == panel.symbol:
                 panel.pushed_order(event)
 
@@ -535,6 +596,7 @@ def start_streams(session):
     stream = UserStream(session.api, session.event, session.connection)
     threading.Thread(target=session.api.trading.maintain, daemon=True).start()
     if session.api.key:
+        session.protection = Protection(session.api)
         threading.Thread(target=session.api.account_socket.maintain, daemon=True).start()
         threading.Thread(target=stream.run, daemon=True).start()
     return stream
@@ -581,11 +643,20 @@ def main():
                         raise ValueError("交易锁状态无效")
                     manual_lock = payload["locked"]
                     return dict(locked=manual_lock)
-                if manual_lock and self.path in ("/trade","/leverage"):
+                if manual_lock and self.path in ("/trade","/leverage","/stop","/flatten"):
                     raise ValueError("手动锁已开启")
                 if self.path != "/profiles":
                     if not panel.api.key and self.path != "/select":
                         raise ValueError("请先启用密钥配置")
+                    if self.path == "/stop":
+                        value = payload.get("value")
+                        if not isinstance(value,str) or (value and not re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,4})?",value)):
+                            raise ValueError("请输入有效的 ROE 百分比")
+                        if value:
+                            panel.settings()
+                        return session.protection.configure(panel.symbol,value)
+                    if self.path == "/flatten":
+                        return dict(message=panel.flatten(session.protection))
                     result = session.operate(self.path, payload)
                     if self.path == "/select":
                         result["profile"] = profiles.active()
@@ -616,6 +687,8 @@ def main():
                     selected.unknown = new.pending.get(panel.symbol)
                     profiles.select(name)
                     user_stream.stopped.set()
+                    if session.protection:
+                        session.protection.close()
                     panel.market.stopped.set()
                     session.api.trading.close()
                     session.api.account_socket.close()
@@ -638,7 +711,7 @@ def main():
                     data = dict(symbols=sorted(session.contracts(payload.get("force") is True)))
                 elif self.path == "/current":
                     data = dict(**session.selection(), profile=profiles.active())
-                elif self.path in ("/trade", "/leverage", "/select", "/profiles", "/lock"):
+                elif self.path in ("/trade", "/leverage", "/select", "/profiles", "/lock", "/stop", "/flatten"):
                     data = self.change(payload)
                 elif self.path == "/history":
                     panel = session.checked(payload)
@@ -646,6 +719,8 @@ def main():
                 elif self.path in ("/book", "/state"):
                     panel = session.checked(payload)
                     if self.path == "/state":
+                        if session.protection and payload.get("force") is True:
+                            session.protection.notify(panel.symbol)
                         data = panel.overview(payload.get("qty"), payload.get("mode","QUEUE"), payload.get("force") is True)
                     else:
                         data = panel.market.snapshot()
@@ -655,6 +730,13 @@ def main():
                                 data["issues"][label] = channel.issue
                             if channel.rpc_issue:
                                 data["issues"][label + " 请求"] = channel.rpc_issue
+                        if data.get("lights") and data.get("bids") and panel.spec:
+                            midpoint = (D(data["bids"][0]) + D(data["asks"][0])) / 2
+                            lights = dict(data["lights"])
+                            if lights["limit"] is not None:
+                                lights["limit"] = max(lights["limit"],float(200 * panel.spec["tick"] / midpoint))
+                            data["lights"] = lights
+                        data["stop"] = session.protection.view(panel.symbol) if session.protection else {}
                         data.update(locked=manual_lock, wallet=panel.wallet, closes=panel.close_details(),
                                     ordersRevision=panel.orders_revision, pingMs=panel.api.trading.ping_ms,
                                     tradingReady=bool(panel.api.key) and panel.api.trading.ready, privateReady=session.connected)

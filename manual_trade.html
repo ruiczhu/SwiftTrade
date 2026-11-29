@@ -36,7 +36,9 @@ h1{margin:0;font-size:24px;letter-spacing:-.03em}
 .lever-buttons button{height:36px;flex:1;white-space:nowrap;padding:0 3px;font-size:12px}
 .lever-buttons button:first-child{flex:1.4}
 .lever-buttons button[aria-pressed=true]{background:var(--paper);color:var(--ink);border-color:var(--paper)}
-.qty-row{grid-column:1/-1}
+.size-stop{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:4px 10px}
+.size-stop .qty-label{flex-wrap:wrap}.size-stop .stop-row{margin:0;flex-wrap:nowrap}.stop-row button{min-height:36px}
+#stopStatus{grid-column:1/-1;overflow-wrap:anywhere}#stopStatus:empty{display:none}
 .qty-label,.mid div{display:flex;align-items:baseline;justify-content:space-between;gap:5px}
 #hint{font-size:11px}
 #qty[readonly]{border-color:var(--long)}
@@ -60,8 +62,8 @@ aside{background:#090d14}
 .book-head,.level{display:grid;grid-template-columns:2.6em 1fr 1fr;gap:3px;padding:0 4px;text-align:right;font-size:12px;line-height:18px}
 .book-head>:first-child,.level>:first-child{text-align:left}
 .book-head{background:#202635;color:var(--muted);line-height:24px;margin-bottom:4px}
-.level{background:linear-gradient(to right,#165354 var(--depth,0%),transparent 0);color:var(--long)}
-.level.ask{background:linear-gradient(to right,#572b3a var(--depth,0%),transparent 0);color:#ff83a2}
+.level{background:linear-gradient(to right,#008f90 var(--depth,0%),transparent 0);color:var(--long)}
+.level.ask{background:linear-gradient(to right,#c72858 var(--depth,0%),transparent 0);color:#ff83a2}
 .level small,.level span{color:#e2e4eb}
 .mid{background:var(--panel);border-block:1px solid var(--line);margin:4px 0;padding:4px}
 .mid strong{font-size:20px}
@@ -121,15 +123,25 @@ select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg
 #newProfile{margin-top:10px}
 #profileMessage:empty,#rateNotice:empty{display:none}
 #rateNotice{white-space:pre-line;overflow-wrap:anywhere;color:#ffb7c8;max-height:8em;overflow:auto}
+#symbol{font:inherit;border:0;background:transparent;padding:0;color:inherit}#symbol::after{content:"⌄";font-size:.65em;margin-left:8px;color:var(--paper)}
+#picker{width:min(360px,92vw)}#picker #search{width:100%}#symbols{margin-top:10px;max-height:45vh;overflow:auto}#symbols button{display:block;text-align:left;width:100%;border:0;border-bottom:1px solid var(--line);background:transparent;padding:9px}#symbols button:is(:hover,:focus-visible){background:#272638;color:var(--paper)}
+.stop-row,#lights{display:flex;gap:5px;align-items:center;flex-wrap:wrap;margin-top:6px}.stop-row input{width:90px}.stop-row [aria-pressed=true]{background:#b3a6ff;color:#14111c}#stopValue{border:2px solid #b3a6ff}
+.grid button .stop-price{display:block;color:#2c1355;font-weight:700}
+#flatten{color:#ff87a7;touch-action:none;user-select:none}#flatten.armed{background:#922d52;color:white}
+#flatten.holding{background:linear-gradient(90deg,#922d52,#922d52) no-repeat left / 100% 100%;animation:hold .55s linear}@keyframes hold{from{background-size:0 100%}to{background-size:100% 100%}}
+#lights{margin:0 0 9px;padding:7px 8px;background:#191e2a;border-radius:4px;gap:4px 12px}#lights small{display:inline-flex;align-items:baseline;gap:6px;font-size:13px;font-weight:600;color:#e2e5ed}#lights small::before{content:"●";color:#687184;font-size:15px}
+@media(max-width:620px){.size-stop{gap:4px}.stop-row button{padding-inline:5px}.stop-row input{max-width:65px}.layout{grid-template-columns: minmax(0,1fr) minmax(145px,32%)}}
+@media(max-width:500px){.layout{grid-template-columns:1fr}}#lights [data-on=up]::before{color:#08d9d6}#lights [data-on=down]::before{color:#ff2f63}#lights [data-on=risk]::before{color:#ffc356}
+#helpTip{position:fixed;z-index:1000;pointer-events:none;max-width:min(330px,calc(100vw - 16px));border:1px solid #575269;border-radius:6px;padding:8px 11px;background:#191723;color:#f2edf9;font-size:12px;line-height:1.55;box-shadow:0 4px 16px #0008}
 </style>
 <main>
-<header><h1 id="symbol">—</h1><small>U 本位 · 实盘</small>
-<form id="contractForm"><input type="search" id="search" list="symbols" placeholder="搜索合约，如 BTC" aria-label="搜索永续合约" autocomplete="off"><datalist id="symbols"></datalist><button id="switch">切换</button></form></header>
+<header><h1><button id="symbol" aria-label="选择合约" aria-haspopup="dialog">—</button></h1><small>U 本位 · 实盘</small>
+<dialog id="picker" aria-label="选择合约"><form id="contractForm"><input id="search" type="search" placeholder="搜索合约，如 BTC" aria-label="搜索合约" autocomplete="off"><button type="button" id="dismissPicker" aria-label="关闭">×</button></form><div id="symbols"></div></dialog></header>
 <dialog id="keyDialog" aria-labelledby="keyTitle"><div class="dialog-head"><h2 id="keyTitle">密钥配置</h2><button id="closeKeys" aria-label="关闭弹窗">×</button></div>
 <div id="profileList"></div><button id="addProfile">＋ 添加新配置</button>
 <form id="newProfile" autocomplete="off" hidden><label>配置名称<input id="profileName" maxlength="64" required></label>
 <label>API Key<input id="apiKey" required></label><label>API Secret<input id="apiSecret" type="password" autocomplete="new-password" required></label>
-<button>保存</button> <button type="button" id="cancelAdd">取消</button></form><p id="profileMessage" role="status"></p></dialog>
+<button id="saveProfile">保存</button> <button type="button" id="cancelAdd">取消</button></form><p id="profileMessage" role="status"></p></dialog>
 <div class="wallet"><span title="含未实现盈亏">合约钱包权益 <strong id="equity">—</strong></span><span>钱包余额 <b id="balance">—</b></span></div>
 <div class="layout"><section><div class="settings">
 <label>委托挂价<select id="match"><option value="QUEUE">同向 1</option><option value="QUEUE_5">同向 5</option><option value="OPPONENT">对手 1</option><option value="OPPONENT_5">对手 5</option></select></label>
@@ -137,22 +149,23 @@ select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg
 <div class="lever-buttons" role="group" aria-labelledby="levLabel">
 <button type="button" data-lev="1">无杠杆</button><button type="button" data-lev="5">5×</button><button type="button" data-lev="10" aria-pressed="true">10×</button><button type="button" data-lev="15">15×</button><button type="button" data-lev="20">20×</button>
 </div></div>
-<label class="qty-row" for="qty"><span class="qty-label"><span>每单数量（<span id="unit">—</span>）</span><small id="hint">回车锁定数量</small></span><input id="qty" inputmode="decimal" autocomplete="off" placeholder="输入数量" aria-describedby="hint"></label></div>
+<div class="size-stop"><label class="qty-row" for="qty"><span class="qty-label"><span>每单数量（<span id="unit">—</span>）</span><small id="hint">回车锁定数量</small></span><input id="qty" inputmode="decimal" autocomplete="off" placeholder="输入数量" aria-describedby="hint"></label>
+<div class="stop-row"><button id="stopEdit">自动止损</button><input id="stopValue" hidden aria-label="止损 ROE 百分比" placeholder="ROE %" inputmode="decimal"><button id="stopOff" aria-label="关闭并撤销当前合约自动止损">×</button></div><small id="stopStatus"></small></div></div>
 <div class="grid">
 <button id="q" disabled>开多<kbd>Q</kbd><span></span></button><button class="short" id="w" disabled>开空<kbd>W</kbd><span></span></button>
 <button id="a" disabled>平多<kbd>A</kbd><span></span></button><button class="short" id="s" disabled>平空<kbd>S</kbd><span></span></button>
 </div>
-<div class="trade-tools"><button id="cancel" class="cancel">撤最近挂单<kbd>Space</kbd></button><button id="manualLock" aria-pressed="false"><span>锁定交易</span><kbd>L</kbd></button></div>
+<div class="trade-tools"><button id="cancel" class="cancel">撤最近挂单<kbd>Space</kbd></button><button id="flatten">⏻ 双向全平</button><button id="manualLock" aria-pressed="false"><span>锁定交易</span><kbd>L</kbd></button></div>
 
 <footer id="result" role="status"></footer>
-</section><aside aria-label="十档盘口"><div class="book-head"><span>档位</span><span>数量</span><span>价格</span></div><div class="book" id="asks"></div>
+</section><aside aria-label="十档盘口"><div id="lights"><small id="move"></small><small id="flow"></small><small id="slip"></small></div><div class="book-head"><span>档位</span><span>数量</span><span>价格</span></div><div class="book" id="asks"></div>
 <div class="mid"><div><small>最新成交</small><strong id="last">—</strong></div><div><small>标记价</small><b id="mark">—</b></div></div>
 <div class="book" id="bids"></div><small class="feed" id="feed"></small></aside></div>
 <section class="history"><h2>当前挂单 <small id="openSymbol"></small></h2>
 <div class="history-scroll"><table><thead><tr><th>下单时间</th><th>方向</th><th>委托量</th><th>成交量</th><th>委托价</th><th>成交均价</th><th>状态</th></tr></thead><tbody id="openOrders"></tbody></table></div>
 <small id="openStatus" role="status"></small></section><section class="history"><h2>历史订单 <small id="historySymbol"></small></h2>
 <div class="history-scroll"><table><thead><tr><th>下单时间</th><th>方向</th><th>委托量</th><th>成交量</th><th>委托价</th><th>成交均价</th><th>状态</th></tr></thead><tbody id="orders"></tbody></table></div>
-<small id="historyStatus" role="status"></small></section></main><footer class="statusbar"><span id="connection"></span><time id="walletTime">等待读取</time><span id="rateNotice" role="status"></span><span id="health" role="status"></span><span id="accountName">当前账户 无</span><button id="reload">刷新<kbd>R</kbd></button><button id="keys">密钥配置</button></footer>
+<small id="historyStatus" role="status"></small></section></main><footer class="statusbar"><small>v0.4.0-dev</small><span id="connection"></span><time id="walletTime">等待读取</time><span id="rateNotice" role="status"></span><span id="health" role="status"></span><span id="accountName">当前账户 无</span><button id="reload">刷新<kbd>R</kbd></button><button id="keys">密钥配置</button></footer>
 <script>
 const el=id=>document.getElementById(id), qty=el('qty'), token=location.hash.slice(1)||sessionStorage.panelToken;
 if(token)sessionStorage.panelToken=token;
@@ -203,6 +216,7 @@ function showWallet(wallet){
     el(key).textContent=Number(wallet[key]).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:4})+' '+wallet.unit;
   }
 }
+let stopState={},armTimer,holdTimer;
 function render(){
   if(walletAt){
     const stale=Date.now()-walletAt>75000;
@@ -214,6 +228,14 @@ function render(){
   lockButton.setAttribute('aria-pressed',String(manualLocked));
   lockButton.querySelector('span').textContent=manualLocked?'解锁交易':'锁定交易';
   const guarded=manualLocked||lockPending;
+  const unavailable=guarded||busy||!activeProfile||!selection.symbol;
+  el('flatten').disabled=unavailable||!tradingReady;
+  if(el('flatten').disabled&&(armTimer||holdTimer))disarm();
+  el('stopEdit').disabled=unavailable;
+  el('stopEdit').textContent=stopState.roe?'止损 ROE '+stopState.roe+'%':'自动止损';
+  el('stopEdit').setAttribute('aria-pressed',String(Boolean(stopState.roe)));
+  el('stopOff').disabled=unavailable||!(stopState.roe||stopState.status);
+  el('stopStatus').textContent=stopState.status||'';
   const fresh=Date.now()-stateAt<75000 && Date.now()-bookAt<5000;
   for(const k of 'qwas'){
     const opening='qw'.includes(k);
@@ -222,9 +244,14 @@ function render(){
     const after=live?(locked&&Number(d.maximum)>0?(Math.min(Number(locked),Number(d.maximum))===Number(d.held)?'已清仓':d.cost):null):d?.after;
     el(k).disabled=guarded||busy||!tradingReady||(opening&&currentLev!==targetLev)||searching()||!locked||!d||Number(d.maximum)<=0||(opening&&Number(locked)>Number(d.maximum));
     el(k).querySelector('span').textContent=opening?'可开 '+(d?clean(d.maximum):'—')+' '+selection.base+'\n预计成本 '+(d?.after?clean(d.after):'—')+'\n预计强平 '+(d?.liq||'—'):
-      (k==='a'?'多仓 ':'空仓 ')+(d?clean(d.held):'—')+' '+selection.base+'\n可平 '+(d?clean(d.maximum):'—')+'\n成本价 '+(d?.cost?clean(d.cost):'—')+(after?' · 减仓后 '+clean(after):'');
+      (k==='a'?'多仓 ':'空仓 ')+(d?clean(d.held):'—')+' '+selection.base+'\n可平 '+(d?clean(d.maximum):'—')+'\n成本价 '+(d?.cost?clean(d.cost):'—')+(after?' · 减仓后 '+clean(after):'')+'\n持仓强平 '+(fresh&&detail?.[k]?.currentLiq?clean(detail[k].currentLiq):'—');
   }
-  el('switch').disabled=busy||!searching();search.disabled=busy;el('cancel').disabled=guarded||busy||!tradingReady||searching()||!selection.symbol;match.disabled=busy;for(const button of levButtons){
+  for(const [key,leg] of [['a','LONG'],['s','SHORT']]){
+    let ref=el(key).querySelector('.stop-price');
+    if(!ref){ref=document.createElement('small');ref.className='stop-price';el(key).append(ref)}
+    const price=stopState.prices?.[leg];ref.textContent=price?'止损 '+clean(price):'';
+  }
+  el('symbol').disabled=busy;search.disabled=busy;el('cancel').disabled=guarded||busy||!tradingReady||searching()||!selection.symbol;match.disabled=busy;for(const button of levButtons){
     button.disabled=guarded||busy||!activeProfile||searching()||!selection.symbol||(maxLev>0&&Number(button.dataset.lev)>maxLev);
     button.setAttribute('aria-pressed',String(button.dataset.lev===targetLev));
   }
@@ -237,7 +264,30 @@ for(const side of ['asks','bids']){
     const size=document.createElement('span');size.id=side+'Qty'+i;row.append(tag,size,price);el(side).append(row);
   }
 }
+function showLights(b){
+  const x=b.bids&&b.lights, ready=x&&!Object.keys(b.issues||{}).some(k=>['十档盘口','成交及标记价'].includes(k));
+  function lamp(id,text,score,direction){
+    const node=el(id),threshold=node.dataset.on===direction ? .8 : 1;
+    node.textContent=text;node.dataset.on=score>=threshold?direction:'';
+  }
+  el('move').dataset.limit=ready&&x.limit?x.limit.toFixed(3)+'%':'等待有效样本';
+  lamp('move',ready?'3秒 '+x.change.toFixed(2)+'%':'3秒 —',ready&&x.limit?Math.abs(x.change)/x.limit:0,x?.change>=0?'up':'down');
+  const buy=ready?x.buy:null, share=Math.max(buy,1-buy);
+  lamp('flow',buy==null?'主买卖 —':(buy>=.5?'主买 ':'主卖 ')+Math.round(100*share)+'%',
+       buy==null?0:Math.min(x.volumeRatio/2,share/.75),buy>=.5?'up':'down');
+  const parts=[];let risk=0;
+  for(const [key,side,label] of [['a','bids','平多'],['s','asks','平空']]){
+    const held=Number((b.closes||b.preview)?.[key]?.held);
+    if(!(held>0)||!b[side]?.length)continue;
+    let left=held,total=0;
+    for(const [i,p] of b[side].entries()){const fill=Math.min(left,Number(b[side+'Qty'][i]));total+=fill*Number(p);left-=fill}
+    const thin=left>held*1e-10, cost=Math.abs(100*(total/held/Number(b[side][0])-1));
+    risk=Math.max(risk,thin?2:cost/.1);parts.push(label+' '+(thin?'十档不足':cost.toFixed(2)+'%'));
+  }
+  lamp('slip','滑点 '+(parts.join(' / ')||'—'),risk,'risk');
+}
 function bookView(b){
+  showLights(b);
   const maxQty=Math.max(0,...(b.asksQty||[]).map(Number),...(b.bidsQty||[]).map(Number));
   for(const side of ['asks','bids'])for(let i=0;i<10;i++){
     const size=b[side+'Qty']?.[i], cell=el(side+'Qty'+i);
@@ -255,11 +305,11 @@ async function books(){
   try{const b=await api('book',{qty:locked,mode:match.value});if(version===selection.version){if(ordersRevision!==b.ordersRevision&&!orderRefreshTimer){
       orderRefreshTimer=setTimeout(()=>{orderRefreshTimer=null;updateHistory()},400);
     }
-    channelIssues=b.issues||{};renderIssues();
+    stopState=b.stop||{};if(stopState.roe&&!b.privateReady&&!stopState.status)stopState.status="账户推送断开 · 保护待核对";channelIssues=b.issues||{};renderIssues();
     ordersRevision=b.ordersRevision;liveCloses=b.closes;tradingReady=b.tradingReady;if(!lockPending&&lockRevision===lockRev)manualLocked=b.locked;
     if(rev===revision){detail=b.preview||null;stateAt=detail?Date.now():0}
     el('connection').textContent=(activeProfile?(tradingReady?'交易 WS 已连接':'交易 WS 连接中'):'未启用账户')+' · WS Ping '+(b.pingMs==null?'—':b.pingMs+' ms')+(activeProfile?' · '+(b.privateReady?'账户推送已连接':'账户快照'):'');bookAt=b.bids?Date.now()-b.age:0;showWallet(b.wallet);bookView(b)}}
-  catch(e){if(version===selection.version){bookAt=0;liveCloses=null;tradingReady=false;el('connection').textContent='本地连接中断';bookView({})}}
+  catch(e){if(version===selection.version){bookAt=0;liveCloses=null;tradingReady=false;stopState={status:'连接中断 · 保护待确认'};el('connection').textContent='本地连接中断';bookView({})}}
   render();setTimeout(books,100);
 }
 const match=el('match'), levButtons=document.querySelectorAll('[data-lev]');
@@ -289,9 +339,9 @@ async function refresh(force=false){
 }
 qty.addEventListener('focus',()=>{if(locked){locked='';qty.value='';qty.readOnly=false;revision++;detail=null;el('hint').textContent='回车锁定数量';render()}});
 qty.addEventListener('keydown',e=>{
-  if(e.key!=='Enter'||e.isComposing)return;e.preventDefault();
+  if(e.key!=='Enter'||e.repeat||e.isComposing)return;e.preventDefault();
   const v=qty.value.trim();if(!/^\d{0,14}(\.\d{1,12})?$/.test(v)||!(Number(v)>0)){el('result').textContent='请输入有效正数';return}
-  locked=v;qty.readOnly=true;qty.blur();revision++;el('hint').textContent='已锁定 · 点击清空重填';render();
+  locked=v;qty.readOnly=true;qty.blur();revision++;el('hint').textContent='已锁定 · 回车或点击重填';render();
   if(!manualLocked&&activeProfile&&currentLev!==targetLev)setLeverage(targetLev);else refresh();
 });
 function press(button){
@@ -310,7 +360,10 @@ async function act(k){
 }
 for(const k of ['q','w','a','s','cancel'])el(k).onclick=()=>act(k);
 document.addEventListener('keydown',e=>{
-  if(el('keyDialog').open||e.target.matches?.('input,select')||e.isComposing||e.altKey||e.metaKey||e.ctrlKey||e.shiftKey)return;
+  if(el('picker').open||el('keyDialog').open||e.target.matches?.('input,select')||e.isComposing||e.altKey||e.metaKey||e.ctrlKey||e.shiftKey)return;
+  if(e.key==='Enter'&&!busy&&(e.target===document.body||e.target.closest?.('.grid,.trade-tools'))){
+    e.preventDefault();if(!e.repeat)qty.focus();return;
+  }
   if(e.key==='l'||e.key==='r'){
     e.preventDefault();if(!e.repeat)el(e.key==='l'?'manualLock':'reload').click();return;
   }
@@ -347,6 +400,7 @@ async function updateHistory(force=false){
   }catch(e){if(request===historyRequest)el('historyStatus').textContent=e.message?'历史订单更新失败 · '+e.message:''}
 }
 function installSelection(current){
+  disarm();stopState={};endStopEdit();
   channelIssues={};requestIssues={};renderIssues();
   ordersRevision=null;clearTimeout(orderRefreshTimer);orderRefreshTimer=null;
   liveCloses=null;tradingReady=false;
@@ -363,23 +417,35 @@ function installSelection(current){
 async function loadSymbols(force=false){
   if(!loadingSymbols)loadingSymbols=api('contracts',{force}).then(x=>{
     symbols=x.symbols;
-    el('symbols').replaceChildren(...symbols.map(s=>{const o=document.createElement('option');o.value=s;return o}));
+    drawSymbols();
   }).finally(()=>{loadingSymbols=null});
   return loadingSymbols;
 }
-search.onfocus=()=>loadSymbols().catch(e=>{el('result').textContent=e.message});
-search.oninput=render;
-search.onkeydown=e=>{if(e.key==='Escape'){search.value='';search.blur();render()}};
-el('contractForm').onsubmit=async e=>{
-  e.preventDefault();if(busy||!searching())return;
-  const term=search.value.trim().toUpperCase();busy=true;render();
+function matchingSymbols(){
+  const term=search.value.trim().toUpperCase();
+  return symbols.filter(s=>s.includes(term)).sort((a,b)=>Number(b.startsWith(term))-Number(a.startsWith(term)));
+}
+function drawSymbols(){
+  const list=el('symbols');list.replaceChildren();
+  for(const symbol of matchingSymbols().slice(0,80)){
+    const button=document.createElement('button');button.textContent=symbol;
+    button.onclick=()=>selectSymbol(symbol);list.append(button);
+  }
+  if(!list.children.length)list.textContent=symbols.length?'没有匹配的合约':'正在读取合约…';
+}
+const picker=el('picker');
+el('symbol').onclick=()=>{picker.showModal();search.focus();drawSymbols();loadSymbols().catch(e=>{el('symbols').textContent=e.message||'合约列表读取失败'})};
+el('dismissPicker').onclick=()=>picker.close();
+picker.onclose=()=>{search.value='';render()};
+search.oninput=drawSymbols;
+el('contractForm').onsubmit=e=>{e.preventDefault();const matches=matchingSymbols(),term=search.value.trim().toUpperCase();
+  const target=matches.find(s=>s===term)||matches.find(s=>s===term+'USDT')||(matches.length===1&&matches[0]);if(target)selectSymbol(target)};
+async function selectSymbol(target){
+  if(busy)return;
+  busy=true;render();
   try{
-    if(!symbols.length)await loadSymbols();
-    const matches=symbols.filter(s=>s.includes(term));
-    const target=symbols.includes(term)?term:(symbols.includes(term+'USDT')?term+'USDT':matches.length===1?matches[0]:null);
-    if(!target)throw Error(matches.length?'请选择列表中的完整合约':'没有匹配的在交易永续合约');
     const current=await api('select',{target});
-    search.value='';search.blur();
+    picker.close();search.value='';
     if(current.version!==selection.version)installSelection(current);
     el('result').textContent='当前合约 '+current.symbol;
   }catch(e){el('result').textContent=e.message}
@@ -457,6 +523,97 @@ el('reload').onclick=async()=>{
   finally{refreshing=false;el('reload').disabled=false}
 };
 function refreshCatalog(){if(!document.hidden)loadSymbols().catch(e=>{el('health').textContent=e.message})}
+const stopInput=el('stopValue'),exitButton=el('flatten');
+function endStopEdit(){stopInput.hidden=true;el('stopEdit').hidden=false}
+el('stopEdit').onclick=()=>{stopInput.value=stopState.roe||'';el('stopEdit').hidden=true;stopInput.hidden=false;stopInput.focus();stopInput.select()};
+async function saveStop(value){
+  if(busy||manualLocked||lockPending)return;
+  busy=true;endStopEdit();stopState={...stopState,status:'更新中'};render();
+  try{stopState=await api('stop',{value})}catch(e){el('result').textContent=e.message}
+  finally{busy=false;render()}
+}
+stopInput.onblur=endStopEdit;
+stopInput.onkeydown=e=>{
+  if(e.isComposing)return;
+  if(e.key==='Escape'){e.preventDefault();endStopEdit()}
+  if(e.key==='Enter'){e.preventDefault();e.stopPropagation();if(!e.repeat&&stopInput.value.trim())saveStop(stopInput.value.trim())}
+};
+el('stopOff').onclick=()=>saveStop('');
+function disarm(){
+  clearTimeout(armTimer);clearTimeout(holdTimer);armTimer=holdTimer=null;
+  exitButton.classList.remove('holding','armed');exitButton.textContent='⏻ 双向全平';
+}
+async function flatten(){
+  disarm();if(exitButton.disabled||document.hidden)return;
+  busy=true;revision++;render();el('result').textContent='退出中…';
+  try{el('result').textContent=(await api('flatten',{})).message}
+  catch(e){el('result').textContent='退出待核对 '+e.message}
+  finally{busy=false;revision++;render();refresh(true);updateHistory(true)}
+}
+exitButton.onpointerdown=e=>{if(e.button!==0||exitButton.disabled)return;disarm();exitButton.classList.add('holding');holdTimer=setTimeout(flatten,550)};
+for(const name of ['pointerup','pointerleave','pointercancel'])exitButton.addEventListener(name,()=>{if(holdTimer)disarm()});
+document.addEventListener('keydown',e=>{
+  if(e.code!=='KeyX'||!e.shiftKey||e.ctrlKey||e.altKey||e.metaKey||e.repeat||e.isComposing||
+     exitButton.disabled||dialog.open||picker.open||e.target.matches?.('input,select'))return;
+  e.preventDefault();if(armTimer){flatten();return}
+  exitButton.classList.add('armed');exitButton.textContent='再按 X';armTimer=setTimeout(disarm,800);
+});
+window.addEventListener('blur',disarm);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)disarm()});
+document.addEventListener('pointerdown',e=>{if(e.target!==exitButton)disarm()},true);
+const helpText={
+  symbol:'打开合约搜索。点击搜索结果切换合约，切换后需要重新确认每单数量。',
+  dismissPicker:'关闭合约搜索，返回当前合约。',
+  q:'Q · 以锁定数量和当前挂价方式买入开多，直接提交。',
+  w:'W · 以锁定数量和当前挂价方式卖出开空，直接提交。',
+  a:'A · 卖出平多，数量取锁定数量和可平多仓中的较小值。',
+  s:'S · 买入平空，数量取锁定数量和可平空仓中的较小值。',
+  cancel:'空格 · 撤销本工具在当前合约的最近一笔普通挂单。部分成交时只撤余量。',
+  flatten:'长按 550 毫秒，或在 800 毫秒内按两次 Shift+X。撤销当前合约的普通挂单和可开仓条件单，再以市价平掉多空仓位。',
+  manualLock:'L · 切换手动交易锁。开启后拦截开平仓、撤单、全平、杠杆与止损设置操作。',
+  stopEdit:'输入按初始保证金计算的止损 ROE。回车应用，Esc 放弃。再次点击可修改，币安确认的止损价显示在对应平仓键上。',
+  stopOff:'关闭当前合约的自动止损，并撤销 SwiftTrade 为多仓和空仓设置的保护单。',
+  reload:'R · 立即刷新账户、合约目录和订单快照，并重新核对当前合约的自动止损。',
+  keys:'管理这台电脑上保存的 API 密钥，并选择交易使用的账户。',
+  closeKeys:'关闭密钥配置窗口。',addProfile:'展开新配置表单，填写名称、API Key 和 API Secret。',
+  cancelAdd:'放弃本次填写，收起新配置表单。',saveProfile:'保存到本机。要用于交易，请再点击该配置的「启动」。',
+  flow:'最近 3 秒主动成交额占比。主买亮青、主卖亮红：同侧占比 ≥75%，且总成交额 ≥近期同长度均值的 2 倍。亮起后，同侧占比低于 60% 或成交额低于 1.6 倍时熄灭。',
+  slip:'按当前仓位估算市价平仓均价相对最优报价的偏差。任一方向 ≥0.10%，或十档不足，亮琥珀灯。深度足够且各方向均低于 0.08% 时熄灭。无可用仓位或盘口显示 —。'
+};
+const profileHelp={'启动':'验证并切换到该密钥配置。','关闭':'停用当前账户，断开该账户的交易连接。','改名':'编辑此配置在本机的显示名称。','删除':'删除本机保存的这组密钥，需要先停用。','保存':'保存新的配置名称。','取消':'放弃改名。'};
+function helpFor(node){
+  if(node.id==='move')return '买一与卖一中间价的 3 秒涨跌。当前亮灯阈值：'+node.dataset.limit+'。取近期绝对涨跌的第 95 百分位与 0.02% 中的较大值，有合约规格时还要求至少两跳。满 30 个历史样本后启用；涨亮青、跌亮红，同向幅度低于阈值的 80% 时熄灭。';
+  if(node.dataset.lev)return '将当前合约杠杆设置为 '+node.dataset.lev+'×，点击即应用。';
+  if(node.closest('#symbols'))return '切换至 '+node.textContent+'，重新加载该合约的盘口、仓位和挂单。';
+  if(node.closest('#profileList'))return profileHelp[node.textContent];
+  return helpText[node.id];
+}
+const tip=document.createElement('div');tip.id='helpTip';tip.role='tooltip';tip.hidden=true;
+let helpTarget=null,helpTimer;
+function hideHelp(){
+  clearTimeout(helpTimer);
+  if(helpTarget)helpTarget.removeAttribute('aria-describedby');
+  helpTarget=null;tip.hidden=true;
+}
+function trackHelp(event){
+  const node=event.target.closest?.('button,#lights small');
+  if(node===helpTarget)return;
+  hideHelp();if(!node||!helpFor(node))return;
+  helpTarget=node;
+  helpTimer=setTimeout(()=>{
+    if(!node.isConnected||!node.getClientRects().length){hideHelp();return}
+    (node.closest('dialog')||document.body).append(tip);
+    tip.textContent=helpFor(node);tip.hidden=false;node.setAttribute('aria-describedby',tip.id);
+    const r=node.getBoundingClientRect(),w=tip.offsetWidth,h=tip.offsetHeight;
+    tip.style.left=Math.max(8,Math.min(innerWidth-w-8,r.left+(r.width-w)/2))+'px';
+    tip.style.top=Math.max(8,r.bottom+8+h<=innerHeight?r.bottom+8:r.top-h-8)+'px';
+  },1000);
+}
+document.addEventListener('pointerover',trackHelp,true);
+document.addEventListener('pointermove',trackHelp,true);
+document.addEventListener('pointerout',e=>{if(helpTarget&&!helpTarget.contains(e.relatedTarget))hideHelp()},true);
+for(const event of ['pointerdown','keydown','scroll','close'])document.addEventListener(event,hideHelp,true);
+window.addEventListener('blur',hideHelp);window.addEventListener('resize',hideHelp);
 async function init(){
   try{installSelection(await api('current',{}));refresh();books();refreshCatalog();setInterval(refreshCatalog,60000)}
   catch(e){el('health').textContent=e.message;setTimeout(init,1200)}

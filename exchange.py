@@ -1,5 +1,7 @@
 """币安 U 本位合约 REST 客户端。只向固定官方主机签名，写请求不做网络重试。"""
 
+import os
+import sys
 import hmac
 import json
 import time
@@ -10,7 +12,7 @@ import threading
 from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
 
 
 
@@ -21,6 +23,14 @@ class ExchangeError(Exception):
     def __init__(self, status, code, message, retry_after=None):
         super().__init__(f"币安 HTTP {status} / {code}: {message}")
         self.status, self.code, self.retry_after = status, code, retry_after
+
+
+def certificate_error(exc):
+    while exc is not None:
+        if isinstance(exc, ssl.SSLCertVerificationError):
+            return exc
+        exc = exc.reason if isinstance(exc, URLError) and isinstance(exc.reason, Exception) else exc.__cause__
+    return None
 
 
 def diagnostic(exc):
@@ -58,6 +68,8 @@ def diagnostic(exc):
         label = "连接被对端重置"
     elif isinstance(reason, TimeoutError):
         label = "连接或响应超时"
+    elif certificate_error(exc):
+        label = "证书验证失败 · " + str(certificate_error(exc).verify_message)
     elif isinstance(reason, ssl.SSLError):
         label = "TLS 握手或证书验证失败"
     else:
@@ -85,11 +97,58 @@ class NoRedirect(HTTPRedirectHandler):
 
 class Binance:
     def __init__(self, pair=None):
-        self.opener = build_opener(NoRedirect)
+        self.context = ssl.create_default_context()
+        self.opener = build_opener(NoRedirect, HTTPSHandler(context=self.context))
+        self.ca_lock = threading.Lock()
+        self.extra_ca = False
+        self.clock_lock = threading.Lock()
+        self.clock_version = 0
         self.key, self.secret = pair or ("", "")
         self.offset = 0
         self.issues = {}
         self.issue_lock = threading.Lock()
+
+    def connect_tls(self, connect):
+        was_loaded = self.extra_ca
+        try:
+            return connect()
+        except Exception as exc:
+            cert = certificate_error(exc)
+            if (was_loaded or sys.platform != "darwin" or os.environ.get("SSL_CERT_FILE")
+                    or os.environ.get("SSL_CERT_DIR") or cert is None
+                    or cert.verify_code not in (2, 18, 19, 20, 21)
+                    or not os.access("/etc/ssl/cert.pem", os.R_OK)):
+                raise
+            with self.ca_lock:
+                if not self.extra_ca:
+                    self.context.load_verify_locations("/etc/ssl/cert.pem")
+                    self.extra_ca = True
+        return connect()
+
+    def open_http(self, request):
+        return self.connect_tls(lambda: self.opener.open(request, timeout=7))
+
+    def websocket(self, url, **options):
+        from websockets.sync.client import connect
+        from websockets.proxy import get_proxy
+        from websockets.uri import parse_uri
+        proxy = get_proxy(parse_uri(url))
+        if proxy and proxy.startswith("https://"):
+            options["proxy_ssl"] = self.context
+        return self.connect_tls(lambda: connect(url, ssl=self.context, proxy=proxy, **options))
+
+    def signed_request(self, send):
+        version = self.clock_version
+        try:
+            return send()
+        except ExchangeError as exc:
+            if exc.code != -1021:
+                raise
+        try:
+            self.sync(version)
+        except (ExchangeError, ConnectionError, OSError) as exc:
+            raise ValueError("请求因时间戳被拒绝，校时失败，本次未重发") from exc
+        return send()
 
     def report(self, source, exc=None):
         with self.issue_lock:
@@ -108,6 +167,11 @@ class Binance:
         return self._request(path, params, method=method, signed=signed)
 
     def _request(self, path, params, *, method, signed):
+        def send():
+            return self._send_request(path, params, method=method, signed=signed)
+        return self.signed_request(send) if signed else send()
+
+    def _send_request(self, path, params, *, method, signed):
         params = dict(params or {})
         headers = {}
         if signed:
@@ -129,7 +193,7 @@ class Binance:
             url += "?" + query
         req = Request(url, data=data, method=method, headers=headers)
         try:
-            with self.opener.open(req, timeout=7) as resp:
+            with self.open_http(req) as resp:
                 result = json.load(resp)
                 self.report(path)
                 return result
@@ -156,8 +220,12 @@ class Binance:
     def now(self):
         return int(time.time() * 1000) + self.offset
 
-    def sync(self):
-        before = time.time_ns() // 1_000_000
-        remote = self.call("/fapi/v1/time")["serverTime"]
-        after = time.time_ns() // 1_000_000
-        self.offset = remote - (before + after) // 2
+    def sync(self, version=None):
+        with self.clock_lock:
+            if version is not None and version != self.clock_version:
+                return
+            before = time.time_ns() // 1_000_000
+            remote = self.call("/fapi/v1/time")["serverTime"]
+            after = time.time_ns() // 1_000_000
+            self.offset = remote - (before + after) // 2
+            self.clock_version += 1

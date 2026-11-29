@@ -9,7 +9,6 @@ from urllib.request import Request
 from uuid import uuid4
 
 from websockets.protocol import State
-from websockets.sync.client import connect
 
 from exchange import BASE, ExchangeError, diagnostic
 
@@ -40,7 +39,7 @@ class TradeSocket:
         while not self.stopped.is_set():
             if not self.ready:
                 try:
-                    ws = connect(TRADE_URL, ping_interval=5, open_timeout=5, close_timeout=1)
+                    ws = self.api.websocket(TRADE_URL, ping_interval=5, open_timeout=5, close_timeout=1)
                     with self.lock:
                         if self.stopped.is_set():
                             ws.close()
@@ -55,6 +54,9 @@ class TradeSocket:
             self.stopped.wait(.25)
 
     def request(self, method, fields):
+        return self.api.signed_request(lambda: self._send(method, fields))
+
+    def _send(self, method, fields):
         with self.lock:
             if not self.ready:
                 raise ValueError("交易 WebSocket 正在连接，本次操作未发送")
@@ -109,7 +111,7 @@ class UserStream:
     def listen_key(self):
         request = Request(BASE + "/fapi/v1/listenKey", method="POST",
                           headers={"X-MBX-APIKEY": self.api.key})
-        with self.api.opener.open(request, timeout=7) as response:
+        with self.api.open_http(request) as response:
             return json.load(response)["listenKey"]
 
     def run(self):
@@ -118,7 +120,7 @@ class UserStream:
             try:
                 key = self.listen_key()
                 url = "wss://fstream.binance.com/private/ws/" + quote(key, safe="")
-                with connect(url, open_timeout=6, close_timeout=1) as ws:
+                with self.api.websocket(url, open_timeout=6, close_timeout=1) as ws:
                     self.api.report("账户推送")
                     self.on_connection(True)
                     delay = 1
