@@ -90,6 +90,58 @@ def diagnostic(exc):
     return dict(reason=label, status=status, code=code, until=until)
 
 
+class ReadBackoff:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.until = 0
+        self.counts = {}
+        self.weight = None
+        self.first_limit = None
+
+    def observe(self, exc):
+        info = diagnostic(exc)
+        if info["status"] not in (418, 429) and info["code"] != -1003:
+            return
+        response = getattr(exc, "response", None)
+        retry = response.headers.get("Retry-After") if response is not None else getattr(exc, "retry_after", None)
+        now = time.time()
+        try:
+            delay = max(1, float(retry))
+        except (TypeError, ValueError):
+            try:
+                delay = max(1, parsedate_to_datetime(retry).timestamp() - now)
+            except (ValueError, TypeError, OverflowError):
+                delay = 60
+        deadline = max(now + (delay if retry or not info["until"] else 0), (info["until"] or 0)/1000)
+        with self.lock:
+            if deadline >= self.until:
+                self.until = deadline
+            if self.first_limit is None:
+                self.first_limit = int(now)
+
+    def count(self, source):
+        with self.lock:
+            self.counts[source] = self.counts.get(source, 0) + 1
+
+    def usage(self, headers):
+        value = headers.get("X-MBX-USED-WEIGHT-1M")
+        if value is not None:
+            with self.lock:
+                self.weight = value
+
+    def summary(self):
+        with self.lock:
+            return dict(counts=self.counts.copy(),weight=self.weight,firstLimit=self.first_limit)
+
+    def check(self):
+        with self.lock:
+            if time.time() < self.until:
+                raise ValueError("后台读取退避至 "+time.strftime("%H:%M:%S",time.localtime(self.until)))
+
+
+READ_BACKOFF = ReadBackoff()
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -135,7 +187,12 @@ class Binance:
         proxy = get_proxy(parse_uri(url))
         if proxy and proxy.startswith("https://"):
             options["proxy_ssl"] = self.context
-        return self.connect_tls(lambda: connect(url, ssl=self.context, proxy=proxy, **options))
+        READ_BACKOFF.check()
+        try:
+            return self.connect_tls(lambda: connect(url, ssl=self.context, proxy=proxy, **options))
+        except Exception as exc:
+            READ_BACKOFF.observe(exc)
+            raise
 
     def signed_request(self, send):
         version = self.clock_version
@@ -172,6 +229,8 @@ class Binance:
         return self.signed_request(send) if signed else send()
 
     def _send_request(self, path, params, *, method, signed):
+        if method == "GET":
+            READ_BACKOFF.check()
         params = dict(params or {})
         headers = {}
         if signed:
@@ -193,11 +252,14 @@ class Binance:
             url += "?" + query
         req = Request(url, data=data, method=method, headers=headers)
         try:
+            READ_BACKOFF.count(path)
             with self.open_http(req) as resp:
+                READ_BACKOFF.usage(resp.headers)
                 result = json.load(resp)
                 self.report(path)
                 return result
         except HTTPError as e:
+            READ_BACKOFF.usage(e.headers)
             try:
                 err = json.loads(e.read())
             except ValueError:
@@ -209,6 +271,7 @@ class Binance:
                 err.get("msg", "请求失败"),
                 e.headers.get("Retry-After"),
             )
+            READ_BACKOFF.observe(error)
             self.report(path, error)
             raise error from None
         except (URLError, TimeoutError, ConnectionError) as e:

@@ -351,6 +351,12 @@ async function books(){
       orderRefreshTimer=setTimeout(()=>{orderRefreshTimer=null;updateHistory()},400);
     }
     stopState=b.stop||{};if(stopState.roe&&!b.privateReady&&!stopState.status)stopState.status="账户推送断开 · 保护待核对";channelIssues=b.issues||{};renderIssues();
+    if(b.usage){
+      const u=b.usage;
+      el('connection').title='最近 REST 回包的 IP 用量（1 分钟）：'+(u.weight??'—')+
+        '\n本进程首次限流：'+(u.firstLimit?new Date(u.firstLimit*1000).toLocaleString():'—')+
+        '\n本进程累计请求：'+Object.entries(u.counts).map(([k,v])=>k+' × '+v).join('，');
+    }
     ordersRevision=b.ordersRevision;liveCloses=b.closes;tradingReady=b.tradingReady;if(!lockPending&&lockRevision===lockRev)manualLocked=b.locked;
     if(rev===revision){detail=b.preview||null;stateAt=detail?Date.now():0}
     el('connection').textContent=(activeProfile?(tradingReady?'交易 WS 已连接':'交易 WS 连接中'):'未启用账户')+' · WS Ping '+(b.pingMs==null?'—':b.pingMs+' ms')+(activeProfile?' · '+(b.privateReady?'账户推送已连接':'账户快照'):'');bookAt=b.bids?Date.now()-b.age:0;showWallet(b.wallet);bookView(b)}}
@@ -662,7 +668,7 @@ document.addEventListener('pointerout',e=>{if(helpTarget&&!helpTarget.contains(e
 for(const event of ['pointerdown','keydown','scroll','close'])document.addEventListener(event,hideHelp,true);
 window.addEventListener('blur',hideHelp);window.addEventListener('resize',hideHelp);
 async function init(){
-  try{installSelection(await api('current',{}));refresh();books();refreshCatalog();setInterval(refreshCatalog,60000)}
+  try{installSelection(await api('current',{}));refresh();books();refreshCatalog()}
   catch(e){el('health').textContent=e.message;setTimeout(init,1200)}
 }
 document.addEventListener("visibilitychange",()=>{if(!document.hidden&&selection.symbol){refresh();updateHistory()}});

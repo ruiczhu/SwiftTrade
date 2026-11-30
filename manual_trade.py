@@ -11,10 +11,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
 
-from exchange import Binance, ExchangeError, diagnostic
+from exchange import READ_BACKOFF, Binance, ExchangeError, diagnostic
 from manual_market import Market
 from protection import Protection
-from profiles import Profiles
+from profiles import Profiles, STORE
 from trade_socket import TradeSocket, UserStream, LivePositions
 
 SYMBOL = "SOXLUSDT"
@@ -30,14 +30,50 @@ MODES = {"QUEUE": "同向 1", "QUEUE_5": "同向 5", "OPPONENT": "对手 1", "OP
 class ManualExchange(Binance):
     def __init__(self, pair=None):
         super().__init__(pair)
+        self.config_lock = threading.Lock()
+        self.config = None
+        self.config_at = 0
         self.trading = TradeSocket(self)
         self.account_socket = TradeSocket(self)
 
+    catalog_guard = threading.Lock()
+    catalog_snapshot = None
+    catalog_at = 0
+
+    def exchange_info(self, force=False):
+        cls = type(self)
+        with cls.catalog_guard:
+            path = STORE / "exchange-info.json"
+            if cls.catalog_snapshot is None:
+                try:
+                    cached = json.loads(path.read_text())
+                    if isinstance(cached["symbols"],list) and cached["symbols"]:
+                        cls.catalog_snapshot, cls.catalog_at = cached, path.stat().st_mtime
+                except (OSError, KeyError, TypeError, ValueError):
+                    pass
+            if force or cls.catalog_snapshot is None or not 0 <= time.time()-cls.catalog_at < 21600:
+                data = self.call("/fapi/v1/exchangeInfo")
+                cls.catalog_snapshot, cls.catalog_at = data, time.time()
+                temp = path.with_suffix("."+uuid4().hex+".tmp")
+                try:
+                    temp.write_text(json.dumps(data))
+                    temp.replace(path)
+                except OSError:
+                    temp.unlink(missing_ok=True)
+            return cls.catalog_snapshot
+
+    def account_config(self):
+        with self.config_lock:
+            if self.config is None or time.monotonic()-self.config_at >= 900:
+                self.config = self.call("/fapi/v1/accountConfig", signed=True)
+                self.config_at = time.monotonic()
+            return self.config
+
     def price_tick(self, symbol):
-        if symbol not in getattr(self, "ticks", {}):
-            self.ticks = {s["symbol"]: D(f["tickSize"]) for s in self.call("/fapi/v1/exchangeInfo")["symbols"]
-                          for f in s["filters"] if f["filterType"] == "PRICE_FILTER"}
-        return self.ticks[symbol]
+        for s in self.exchange_info()["symbols"]:
+            if s["symbol"] == symbol:
+                return next(D(f["tickSize"]) for f in s["filters"] if f["filterType"]=="PRICE_FILTER")
+        raise ValueError("合约信息缺失，请刷新目录")
 
     def write(self, method, params):
         return self.trading.request({"POST": "order.place", "DELETE": "order.cancel"}[method], params)
@@ -144,11 +180,11 @@ class Panel:
         if self.spec and time.monotonic() - self.spec_time < 300:
             return self.spec
         self.api.sync()
-        specs = self.api.call("/fapi/v1/exchangeInfo")["symbols"]
+        specs = self.api.exchange_info()["symbols"]
         spec = next((s for s in specs if s["symbol"] == self.symbol), {})
         if spec.get("status") != "TRADING":
             raise ValueError(f"{self.symbol} 当前不可交易")
-        account_config = self.private("/fapi/v1/accountConfig")
+        account_config = self.api.account_config()
         if not account_config["dualSidePosition"]:
             raise ValueError("当前为单向持仓，请在币安选择双向持仓后使用")
         cfg = self.private("/fapi/v1/symbolConfig", symbol=self.symbol)[0]
@@ -464,7 +500,7 @@ class Panel:
                         for order in orders + opens:
                             self.record_order(order, order.get("updateTime", order["time"]))
                     self.history_warning = ""
-                except (ConnectionError, ExchangeError) as exc:
+                except (ConnectionError, ExchangeError, ValueError) as exc:
                     auth = isinstance(exc, ExchangeError) and exc.code == -2015
                     self.history_warning = ("历史快照鉴权失败（-2015），请核对权限和出口 IP 白名单"
                                             if auth else "订单快照未同步，可按 R 重试")
@@ -537,6 +573,10 @@ class ContractSession:
     def event(self, event):
         with self.stream_lock:
             panel = self.active[1]
+            if event.get("e") == "ACCOUNT_CONFIG_UPDATE":
+                with self.api.config_lock:
+                    self.api.config = None
+                panel.spec_time = 0
             panel.live.event(event)
             if self.protection:
                 self.protection.event(event)
@@ -545,8 +585,8 @@ class ContractSession:
 
     def contracts(self, force=False):
         with self.catalog_lock:
-            if force or not self.catalog or time.monotonic() - self.catalog_time >= 60:
-                rows = self.api.call("/fapi/v1/exchangeInfo")["symbols"]
+            if force or not self.catalog or time.monotonic() - self.catalog_time >= 21600:
+                rows = self.api.exchange_info(force)["symbols"]
                 self.catalog = {r["symbol"]: r for r in rows if r["status"] == "TRADING"
                                 and r["contractType"] in ("PERPETUAL", "TRADIFI_PERPETUAL")
                                 and r["marginAsset"] in ("USDT", "USDC")
@@ -594,8 +634,8 @@ class ContractSession:
 def start_streams(session):
     session.active[1].market.start()
     stream = UserStream(session.api, session.event, session.connection)
-    threading.Thread(target=session.api.trading.maintain, daemon=True).start()
     if session.api.key:
+        threading.Thread(target=session.api.trading.maintain, daemon=True).start()
         session.protection = Protection(session.api)
         threading.Thread(target=session.api.account_socket.maintain, daemon=True).start()
         threading.Thread(target=stream.run, daemon=True).start()
@@ -724,6 +764,7 @@ def main():
                         data = panel.overview(payload.get("qty"), payload.get("mode","QUEUE"), payload.get("force") is True)
                     else:
                         data = panel.market.snapshot()
+                        data["usage"] = READ_BACKOFF.summary()
                         data["issues"].update(panel.api.diagnostics())
                         for label, channel in (("交易 WS", panel.api.trading), ("账户 WS", panel.api.account_socket)):
                             if channel.issue:

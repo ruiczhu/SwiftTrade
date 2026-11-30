@@ -3,14 +3,12 @@ import hmac
 import json
 import threading
 import time
-from urllib.error import HTTPError
 from urllib.parse import quote
-from urllib.request import Request
 from uuid import uuid4
 
 from websockets.protocol import State
 
-from exchange import BASE, ExchangeError, diagnostic
+from exchange import READ_BACKOFF, ExchangeError, diagnostic
 
 TRADE_URL = "wss://ws-fapi.binance.com/ws-fapi/v1"
 
@@ -54,17 +52,24 @@ class TradeSocket:
             self.stopped.wait(.25)
 
     def request(self, method, fields):
+        if not method.startswith("order."):
+            READ_BACKOFF.check()
+        if method.startswith("userDataStream."):
+            return self._send(method, fields)
         return self.api.signed_request(lambda: self._send(method, fields))
 
     def _send(self, method, fields):
         with self.lock:
             if not self.ready:
                 raise ValueError("交易 WebSocket 正在连接，本次操作未发送")
-            params = dict(fields, apiKey=self.api.key, timestamp=self.api.now(), recvWindow=5000)
-            payload = "&".join(f"{key}={params[key]}" for key in sorted(params))
-            params["signature"] = hmac.digest(self.api.secret.encode(), payload.encode(), "sha256").hex()
+            params = dict(fields, apiKey=self.api.key)
+            if not method.startswith("userDataStream."):
+                params.update(timestamp=self.api.now(), recvWindow=5000)
+                payload = "&".join(f"{key}={params[key]}" for key in sorted(params))
+                params["signature"] = hmac.digest(self.api.secret.encode(), payload.encode(), "sha256").hex()
             rid = uuid4().hex
             try:
+                READ_BACKOFF.count(method)
                 self.ws.send(json.dumps(dict(id=rid, method=method, params=params)))
                 reply = json.loads(self.ws.recv(timeout=5))
                 if reply["id"] != rid:
@@ -82,6 +87,7 @@ class TradeSocket:
                 self.rpc_issue = None
                 return result
             except ExchangeError as exc:
+                READ_BACKOFF.observe(exc)
                 self.rpc_issue = diagnostic(exc)
                 raise
             except Exception as exc:
@@ -108,11 +114,8 @@ class UserStream:
         self.on_connection = on_connection
         self.stopped = threading.Event()
 
-    def listen_key(self):
-        request = Request(BASE + "/fapi/v1/listenKey", method="POST",
-                          headers={"X-MBX-APIKEY": self.api.key})
-        with self.api.open_http(request) as response:
-            return json.load(response)["listenKey"]
+    def listen_key(self, method="start"):
+        return self.api.account_socket.request("userDataStream."+method, {})["listenKey"]
 
     def run(self):
         delay = 1
@@ -127,7 +130,7 @@ class UserStream:
                     renewal = time.monotonic() + 1800
                     while not self.stopped.is_set():
                         if time.monotonic() >= renewal:
-                            if self.listen_key() != key:
+                            if self.listen_key("ping") != key:
                                 break
                             renewal = time.monotonic() + 1800
                         try:
@@ -137,15 +140,6 @@ class UserStream:
                         if event.get("e") == "listenKeyExpired":
                             break
                         self.on_event(event)
-            except HTTPError as exc:
-                try:
-                    error = json.loads(exc.read())
-                except ValueError:
-                    error = {}
-                self.api.report("账户推送", ExchangeError(exc.code, error.get("code"), error.get("msg", ""), exc.headers.get("Retry-After")))
-                if exc.code in (401, 403, 418, 429):
-                    retry = exc.headers.get("Retry-After", "")
-                    delay = max(delay, int(retry) if retry.isdigit() else 60)
             except Exception as exc:
                 self.api.report("账户推送", exc)
             finally:
