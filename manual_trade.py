@@ -159,6 +159,8 @@ class Panel:
         self.orders_lock = threading.Lock()
         self.history_lock = threading.Lock()
         self.order_cache = {}
+        self.last_order = None
+        self.tracked_id = None
         self.history_sync = threading.Event()
         self.history_sync.set()
         self.history_warning = ""
@@ -368,6 +370,7 @@ class Panel:
                 protection.notify(symbol)
 
     def trade(self, key, value, mode="QUEUE"):
+        start = time.monotonic_ns()
         if not self.lock.acquire(False):
             raise ValueError("上一操作处理中")
         try:
@@ -386,7 +389,9 @@ class Panel:
                     if isinstance(receipt, dict) and receipt.get("status") == "CANCELED":
                         stamp = receipt.get("updateTime") or int(time.time() * 1000)
                         with self.orders_lock:
-                            self.record_order({"time": stamp, **receipt}, stamp)
+                            self.tracked_id = str(order["orderId"])
+                            self.record_order({"time": stamp, **receipt, "_cancelReceipt":True}, stamp)
+                            self.last_order = self.order_cache.get(self.tracked_id, (0,self.last_order))[1]
                 finally:
                     self.live.invalidate()
                 return f"已撤单 #{order['orderId']}"
@@ -397,6 +402,10 @@ class Panel:
             qty = amount(value)
             if self.unknown:
                 previous = self.private("/fapi/v1/order", symbol=self.symbol, origClientOrderId=self.unknown)
+                with self.orders_lock:
+                    self.tracked_id = str(previous["orderId"])
+                    self.record_order(previous, previous.get("updateTime", previous["time"]))
+                    self.last_order = self.order_cache.get(self.tracked_id,(0,self.last_order))[1]
                 self.unknown = None
                 return f"上一笔已核实 #{previous['orderId']} · {previous['status']}，本次未追加委托"
             state = self.state
@@ -434,7 +443,12 @@ class Panel:
                        price="0", avgPrice="0", executedQty="0", status="NEW")
             raw.update(result)
             with self.orders_lock:
+                self.tracked_id = str(result["orderId"])
                 self.record_order(raw, stamp, ack=True)
+                self.last_order = self.order_cache[self.tracked_id][1]
+                if "_sent" in result:
+                    self.last_order["timing"].update(prep=round((result["_sent"]-start)/1e6),
+                                                    rpc=round((result["_received"]-result["_sent"])/1e6))
             if key in "as":
                 self.live.invalidate()
             return f"已提交 {qty} · {MODES[mode]} · #{result['orderId']}"
@@ -456,8 +470,11 @@ class Panel:
 
     def pushed_order(self, event):
         o = event["o"]
-        raw = dict(orderId=o["i"], time=o.get("T", event["T"]), side=o["S"], positionSide=o["ps"],
+        raw = dict(orderId=o["i"], clientOrderId=o.get("c",""), time=o.get("T", event["T"]), side=o["S"], positionSide=o["ps"],
                    origQty=o["q"], executedQty=o["z"], price=o["p"], avgPrice=o["ap"], status=o["X"])
+        raw["_event"] = True
+        if o.get("x") == "TRADE" and D(o.get("l","0")) == D(o["z"]) > 0:
+            raw["_firstFill"] = raw["time"]
         with self.orders_lock:
             self.record_order(raw, event["T"])
 
@@ -474,9 +491,23 @@ class Panel:
             if old_stamp > stamp or D(row["filled"]) < D(old["filled"]):
                 return
             row["time"] = min(old["time"], row["time"])
+        timing = previous[1].get("timing",{}).copy() if previous else {}
+        if not ack:
+            if raw.get("_event"):
+                if row["status"] == "NEW":
+                    timing.setdefault("created", stamp)
+            elif "updateTime" in raw and "orderId" in raw and raw.get("_cancelReceipt") is not True:
+                timing["created"] = raw["time"]
+            if "_firstFill" in raw:
+                timing["firstFill"] = raw["_firstFill"]
+            if row["status"] == "FILLED":
+                timing.setdefault("filledAt",stamp)
+        row["timing"] = timing
         # A minimal ACK has no exchange timestamp. The first exchange update wins.
         self.order_cache[key] = (0 if ack and row["status"] == "NEW" else stamp, row)
-        self.orders_revision += 1
+        if key == self.tracked_id or (self.tracked_id is None and raw.get("clientOrderId","").startswith(PREFIX)
+                                      and (not self.last_order or int(key) >= int(self.last_order["id"]))):
+            self.last_order = row
         if row["status"] not in working:
             finished = sorted((r for _, r in self.order_cache.values() if r["status"] not in working),
                               key=lambda r: (r["time"], int(r["id"])), reverse=True)
@@ -523,6 +554,12 @@ class Panel:
         for key in ACTIONS:
             price, held, maximum = self.metrics(state, book, key, mode)
             item = dict(held=format(held, "f"), maximum=format(maximum, "f"))
+            executable = D(0)
+            if qty and not qty % state["step"]:
+                candidate = min(qty, maximum) if key in "as" else qty
+                if state["minimum"] <= candidate <= maximum and (key in "as" or candidate * price >= state["minNotional"]):
+                    executable = candidate
+            item["executable"] = format(executable, "f")
             position = next((p for p in state["positions"] if p["positionSide"] == ACTIONS[key][1]), None)
             entry = D(position["entryPrice"]) if position else D(0)
             if held:
@@ -626,7 +663,9 @@ class ContractSession:
                 return self.selection()
             if path == "/leverage":
                 return dict(message=panel.change_leverage(payload.get("value")))
-            return dict(message=panel.trade(payload["key"], payload.get("qty"), payload.get("mode", "QUEUE")))
+            before = panel.latest_ack
+            message = panel.trade(payload["key"], payload.get("qty"), payload.get("mode", "QUEUE"))
+            return dict(message=message, orderId=str(panel.latest_ack) if panel.latest_ack != before else None)
         finally:
             self.operations.release()
 
@@ -778,6 +817,9 @@ def main():
                                 lights["limit"] = max(lights["limit"],float(200 * panel.spec["tick"] / midpoint))
                             data["lights"] = lights
                         data["stop"] = session.protection.view(panel.symbol) if session.protection else {}
+                        with panel.orders_lock:
+                            data["lastOrder"] = panel.last_order
+                        data["orderUncertain"] = bool(panel.unknown)
                         data.update(locked=manual_lock, wallet=panel.wallet, closes=panel.close_details(),
                                     ordersRevision=panel.orders_revision, pingMs=panel.api.trading.ping_ms,
                                     tradingReady=bool(panel.api.key) and panel.api.trading.ready, privateReady=session.connected)

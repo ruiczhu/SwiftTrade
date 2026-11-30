@@ -70,8 +70,10 @@ class TradeSocket:
             rid = uuid4().hex
             try:
                 READ_BACKOFF.count(method)
+                sent = time.monotonic_ns()
                 self.ws.send(json.dumps(dict(id=rid, method=method, params=params)))
                 reply = json.loads(self.ws.recv(timeout=5))
+                received = time.monotonic_ns()
                 if reply["id"] != rid:
                     raise ValueError("响应序号不匹配")
                 if reply["status"] != 200:
@@ -85,6 +87,8 @@ class TradeSocket:
                 if method in ("order.place", "order.cancel") and "orderId" not in result:
                     raise ValueError("响应缺少订单号")
                 self.rpc_issue = None
+                if method == "order.place":
+                    result = dict(result, _sent=sent, _received=received)
                 return result
             except ExchangeError as exc:
                 READ_BACKOFF.observe(exc)

@@ -2,6 +2,8 @@
 import hashlib
 import sqlite3
 import threading
+import time
+from exchange import ExchangeError
 from decimal import Decimal as D, ROUND_CEILING, ROUND_FLOOR
 from uuid import uuid4
 
@@ -85,9 +87,13 @@ class Protection:
         with self.condition:
             return dict(roe=self.settings.get(symbol,""), **self.views.get(symbol,{"status":"","prices":{}}))
 
-    def status(self, symbol, status, prices):
+    def status(self, symbol, status, prices, stages=None):
         with self.condition:
-            self.views[symbol] = dict(status=status, prices=prices.copy())
+            previous = self.views.get(symbol,{})
+            last = dict(previous.get("last", {}))
+            for leg, price in prices.items():
+                last[leg] = dict(price=price, at=int(time.time()))
+            self.views[symbol] = dict(status=status, prices=prices.copy(), stages=dict(stages or {}), last=last)
 
     def algos(self, symbol):
         return self.api.call(OPEN, dict(symbol=symbol), signed=True)
@@ -97,6 +103,8 @@ class Protection:
 
     def update(self, symbol):
         prices = {}
+        stages = {}
+        submitting = None
         self.status(symbol, "更新中", prices)
         try:
             value = self.settings[symbol]
@@ -124,6 +132,8 @@ class Protection:
                     prices[leg] = o["triggerPrice"]
                 else:
                     self.cancel(o)
+                    stages[leg] = "updating"
+                    self.status(symbol,"更新中",prices,stages)
             for leg, target in targets.items():
                 if leg in prices:
                     continue
@@ -131,10 +141,14 @@ class Protection:
                               positionSide=leg,side="SELL" if leg=="LONG" else "BUY",
                               closePosition="true",workingType="MARK_PRICE",triggerPrice=format(target,"f"),
                               clientAlgoId=PREFIX+uuid4().hex[:24])
+                submitting = leg
                 ack = self.api._request(ALGO, params, method="POST", signed=True)
                 if ack.get("algoStatus") != "NEW":
                     raise ValueError("条件单状态待核对")
                 prices[leg] = ack["triggerPrice"]
+                submitting = None
+                stages[leg] = "confirmed"
+                self.status(symbol,"更新中",prices,stages)
             if not value:
                 with sqlite3.connect(self.path) as db:
                     db.execute("DELETE FROM stops WHERE account=? AND symbol=?",(self.account,symbol))
@@ -142,4 +156,6 @@ class Protection:
                     self.settings.pop(symbol,None)
             self.status(symbol, "", prices)
         except Exception as exc:
-            self.status(symbol, "保护待确认 · "+str(exc), prices)
+            if submitting and isinstance(exc, ExchangeError) and 400 <= exc.status < 500 and exc.code not in (-1006,-1007):
+                stages[submitting] = "missing"
+            self.status(symbol, "保护待确认 · "+str(exc), prices, stages)
