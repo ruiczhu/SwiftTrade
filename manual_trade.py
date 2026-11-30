@@ -446,6 +446,7 @@ class Panel:
                 self.tracked_id = str(result["orderId"])
                 self.record_order(raw, stamp, ack=True)
                 self.last_order = self.order_cache[self.tracked_id][1]
+                self.last_order["priceMatch"] = mode
                 if "_sent" in result:
                     self.last_order["timing"].update(prep=round((result["_sent"]-start)/1e6),
                                                     rpc=round((result["_received"]-result["_sent"])/1e6))
@@ -472,6 +473,7 @@ class Panel:
         o = event["o"]
         raw = dict(orderId=o["i"], clientOrderId=o.get("c",""), time=o.get("T", event["T"]), side=o["S"], positionSide=o["ps"],
                    origQty=o["q"], executedQty=o["z"], price=o["p"], avgPrice=o["ap"], status=o["X"])
+        raw["priceMatch"] = o.get("pm")
         raw["_event"] = True
         if o.get("x") == "TRADE" and D(o.get("l","0")) == D(o["z"]) > 0:
             raw["_firstFill"] = raw["time"]
@@ -502,6 +504,7 @@ class Panel:
                 timing["firstFill"] = raw["_firstFill"]
             if row["status"] == "FILLED":
                 timing.setdefault("filledAt",stamp)
+        row["priceMatch"] = raw.get("priceMatch") or (previous[1].get("priceMatch") if previous else None)
         row["timing"] = timing
         # A minimal ACK has no exchange timestamp. The first exchange update wins.
         self.order_cache[key] = (0 if ack and row["status"] == "NEW" else stamp, row)
@@ -816,6 +819,7 @@ def main():
                             if lights["limit"] is not None:
                                 lights["limit"] = max(lights["limit"],float(200 * panel.spec["tick"] / midpoint))
                             data["lights"] = lights
+                        data["positionSizes"] = panel.live.position_sizes()
                         data["stop"] = session.protection.view(panel.symbol) if session.protection else {}
                         with panel.orders_lock:
                             data["lastOrder"] = panel.last_order

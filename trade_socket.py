@@ -161,11 +161,13 @@ class LivePositions:
         self.version = 0
         self.synced = 0
         self.legs = {}
+        self.known_legs = set()
         self.orders = {}
         self.latest_seen = 0
 
     def connection(self, connected):
         with self.lock:
+            self.known_legs.clear()
             self.connected = connected
             self.version += 1
             self.synced = 0
@@ -181,6 +183,7 @@ class LivePositions:
             if version != self.version or not self.connected:
                 return
             self.legs = {p["positionSide"]: (p["positionAmt"], p["entryPrice"]) for p in positions}
+            self.known_legs = {"LONG","SHORT"}
             self.orders = {int(o["orderId"]): o for o in orders}
             self.synced = time.monotonic()
 
@@ -190,6 +193,7 @@ class LivePositions:
                 for p in event["a"].get("P", []):
                     if p["s"] == self.symbol:
                         self.version += 1
+                        self.known_legs.add(p["ps"])
                         self.legs[p["ps"]] = (p["pa"], p["ep"])
             elif event["e"] == "ORDER_TRADE_UPDATE":
                 o = event["o"]
@@ -206,6 +210,10 @@ class LivePositions:
                 # Position and order events can arrive separately on a partial/full close.
                 if o["x"] == "TRADE" and (o["S"], o["ps"]) in (("SELL","LONG"), ("BUY","SHORT")):
                     self.synced = 0
+
+    def position_sizes(self):
+        with self.lock:
+            return {leg:self.legs.get(leg, ("0",))[0] for leg in self.known_legs if self.connected}
 
     def snapshot(self):
         with self.lock:

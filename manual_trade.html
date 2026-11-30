@@ -172,6 +172,8 @@ select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg
 #fillBar i{display:block;height:100%;width:var(--filled,0%);background-color:var(--fill,#828897);transition:width .15s}
 #lastOrder[data-close=true] #fillBar i{background-image:repeating-linear-gradient(0deg,transparent 0 3px,#17192042 3px 4px),repeating-linear-gradient(90deg,transparent 0 5px,#17192042 5px 6px)}
 #timingPanel{background:var(--panel);padding:7px 10px;font-size:12px;white-space:pre-line}
+.row-details{font-size:11px;padding:2px 6px}.detail-row td{white-space:pre-line;text-align:left;background:var(--panel);color:var(--text);line-height:1.6}
+#timingToggle,.row-details{width:26px;height:26px;padding:0;line-height:1;font:600 16px/1 system-ui}
 </style>
 <div id="marketAlert" aria-hidden="true"></div><main>
 <header><h1><button id="symbol" aria-label="选择合约" aria-haspopup="dialog">—</button></h1><small>U 本位 · 实盘</small>
@@ -197,16 +199,16 @@ select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg
 </div>
 <div class="trade-tools"><button id="cancel" class="cancel">撤最近挂单<kbd>Space</kbd></button><button id="flatten">⏻ 双向全平</button><button id="manualLock" aria-pressed="false"><span>锁定交易</span><kbd>L</kbd></button></div>
 
-<section id="lastOrder" aria-label="上一单"><div><small id="lastAction">上一单</small><span id="lastProgress">暂无记录</span></div><div class="order-price"><small id="lastPriceLabel">委托价</small><strong id="lastPrice">—</strong></div><button id="timingToggle" aria-expanded="false" aria-controls="timingPanel" disabled>耗时</button><div id="fillBar" aria-hidden="true"><i></i></div></section>
+<section id="lastOrder" aria-label="上一单"><div><small id="lastAction">上一单</small><span id="lastProgress">暂无记录</span></div><div class="order-price"><small id="lastPriceLabel">委托价</small><strong id="lastPrice">—</strong></div><button id="timingToggle" aria-expanded="false" aria-controls="timingPanel" aria-label="查看上一单详情" disabled>ⓘ</button><div id="fillBar" aria-hidden="true"><i></i></div></section>
 <div id="timingPanel" hidden></div>
 <footer id="result" role="status"></footer>
 </section><aside aria-label="十档盘口"><div class="book-head"><span>档位</span><span>数量</span><span>价格</span></div><div class="book" id="asks"></div>
 <div class="mid"><div><small>最新成交</small><strong id="last">—</strong></div><div><small>标记价</small><b id="mark">—</b></div></div>
 <div class="book" id="bids"></div><small class="feed" id="feed"></small></aside></div>
 <section class="history"><h2>当前挂单 <small id="openSymbol"></small></h2>
-<div class="history-scroll"><table><thead><tr><th>下单时间</th><th>方向</th><th>委托量</th><th>成交量</th><th>委托价</th><th>成交均价</th><th>状态</th></tr></thead><tbody id="openOrders"></tbody></table></div>
+<div class="history-scroll"><table><thead><tr><th>下单时间</th><th>方向</th><th>委托量</th><th>成交量</th><th>委托价</th><th>成交均价</th><th>状态</th><th aria-label="订单详情"></th></tr></thead><tbody id="openOrders"></tbody></table></div>
 <small id="openStatus" role="status"></small></section><section class="history"><h2>历史订单 <small id="historySymbol"></small></h2>
-<div class="history-scroll"><table><thead><tr><th>下单时间</th><th>方向</th><th>委托量</th><th>成交量</th><th>委托价</th><th>成交均价</th><th>状态</th></tr></thead><tbody id="orders"></tbody></table></div>
+<div class="history-scroll"><table><thead><tr><th>下单时间</th><th>方向</th><th>委托量</th><th>成交量</th><th>委托价</th><th>成交均价</th><th>状态</th><th aria-label="订单详情"></th></tr></thead><tbody id="orders"></tbody></table></div>
 <small id="historyStatus" role="status"></small></section></main><footer class="statusbar"><small>v0.4.0-dev</small><span id="connection"></span><time id="walletTime">等待读取</time><span id="rateNotice" role="status"></span><span id="health" role="status"></span><span id="accountName">当前账户 无</span><button id="reload">刷新<kbd>R</kbd></button><button id="keys">密钥配置</button></footer>
 <script>
 const el=id=>document.getElementById(id), qty=el('qty'), token=location.hash.slice(1)||sessionStorage.panelToken;
@@ -258,7 +260,7 @@ function showWallet(wallet){
     el(key).textContent=Number(wallet[key]).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:4})+' '+wallet.unit;
   }
 }
-let stopState={},armTimer,holdTimer;
+let positionSizes={},stopState={},armTimer,holdTimer;
 function styleNumbers(node,text){
   if(node.textContent===text)return;
   const parts=text.split(/(-?\d+(?:\.\d+)?)/g);
@@ -285,7 +287,13 @@ function render(){
   el('stopEdit').textContent=stopState.roe?'止损 ROE '+stopState.roe+'%':'自动止损';
   el('stopEdit').setAttribute('aria-pressed',String(Boolean(stopState.roe)));
   el('stopOff').disabled=unavailable||!(stopState.roe||stopState.status);
-  el('stopStatus').textContent=stopState.status||'';
+  const sizeFor=(key,leg)=>positionSizes[leg]??liveCloses?.[key]?.held??detail?.[key]?.held;
+  const flat=['LONG','SHORT'].every((leg,i)=>Number(sizeFor(i?'s':'a',leg))===0);
+  let summary=stopState.status||'';
+  if(flat&&summary){
+    summary=summary.startsWith('保护待确认 · ')?summary.replace('保护待确认','止损委托清理待核对'):'';
+  }
+  el('stopStatus').textContent=summary;
   el('tradeContext').textContent=(activeProfile||'未启用账户')+'  /  '+(selection.symbol||'—');
   const fresh=Date.now()-stateAt<75000 && Date.now()-bookAt<5000;
   for(const k of 'qwas'){
@@ -303,17 +311,17 @@ function render(){
   for(const [key,leg] of [['a','LONG'],['s','SHORT']]){
     let ref=el(key).querySelector('.stop-price');
     if(!ref){ref=document.createElement('small');ref.className='stop-price';el(key).append(ref)}
-    const held=(fresh&&(liveCloses||detail)?.[key]) || null;
+    const size=sizeFor(key,leg);
     const price=stopState.prices?.[leg], last=stopState.last?.[leg];
     const lastText=last?' · 上次 '+clean(last.price)+' '+new Date(last.at*1000).toLocaleTimeString():'';
     let text='',tone='';
-    if(!held||Number(held.held)>0){
+    if(size==null||Math.abs(Number(size))>0){
       if(stopState.offline){text='? 保护待核对'+lastText;tone='pending'}
       else if(stopState.stages?.[leg]==='missing'){text='! '+(key==='a'?'多仓':'空仓')+'暂无止损';tone='danger'}
       else if(price){text='✓ 止损已挂  '+clean(price);tone='confirmed'}
       else if(stopState.status==='更新中'){text='◌ 止损更新中';tone='pending'}
       else if(stopState.roe||stopState.status){text='? 保护待核对'+lastText;tone='pending'}
-      else if(held){text='止损已关闭'}
+      else if(size!=null){text='止损已关闭'}
     }
     styleNumbers(ref,text);ref.dataset.tone=tone;
   }
@@ -388,7 +396,8 @@ function bookView(b){
   el('last').title=b.lastTime?'最近成交 '+new Date(b.lastTime).toLocaleTimeString():'';
   el('feed').textContent=b.source==='WS'?'实时盘口':b.source==='REST'?'REST 备用盘口':'等待盘口';
 }
-let localAck=null;
+const receipts=new Map(),expandedOrders=new Set();
+const priceModes={QUEUE:'同向 1',QUEUE_5:'同向 5',OPPONENT:'对手 1',OPPONENT_5:'对手 5',NONE:'指定价格'};
 el('timingToggle').onclick=()=>{
   const panel=el('timingPanel');panel.hidden=!panel.hidden;
   el('timingToggle').setAttribute('aria-expanded',String(!panel.hidden));
@@ -397,8 +406,22 @@ function duration(ms){
   if(ms==null||!Number.isFinite(ms)||ms<0)return '—';
   return ms<1000?ms+' ms':(ms/1000).toFixed(2)+' 秒';
 }
+function orderDetails(row){
+  const t=row.timing||{},price=n=>Number(n)>0?clean(n):'—';
+  return [
+    selection.symbol+' · '+row.direction+' · '+(statuses[row.status]||row.status),
+    '订单号　#'+row.id,'下单时间　'+new Date(row.time).toLocaleString('zh-CN',{hour12:false}),
+    '挂价方式　'+(priceModes[row.priceMatch]||row.priceMatch||'—'),
+    '成交 / 委托量　'+clean(row.filled)+' / '+clean(row.quantity)+' '+selection.base,
+    '委托价　'+price(row.price)+'　成交均价　'+price(row.average),
+    '本地处理至发单　'+duration(t.prep),'交易 WS 发出至回执　'+duration(t.rpc),
+    '点击至面板收到回执　'+duration(receipts.get(row.id)?.ms),
+    '交易所受理至首笔成交　'+duration(t.firstFill-t.created),
+    '交易所受理至全部成交　'+duration(t.filledAt-t.created)
+  ].join('\n');
+}
 function showLastOrder(row,uncertain=false){
-  const tracker=el('lastOrder'), t=row?.timing||{};
+  const tracker=el('lastOrder');
   const qty=Number(row?.quantity),filled=Number(row?.filled),fraction=qty>0?Math.max(0,Math.min(1,filled/qty)):0;
   tracker.style.setProperty('--filled',fraction*100+'%');
   const colored=row&&(['NEW','PARTIALLY_FILLED','FILLED'].includes(row.status)||fraction>0);
@@ -406,12 +429,7 @@ function showLastOrder(row,uncertain=false){
   tracker.dataset.close=String(!!row?.direction?.startsWith('平'));
   el('timingToggle').disabled=!row;
   if(!row){el('timingPanel').hidden=true;el('timingToggle').setAttribute('aria-expanded','false')}
-  el('timingPanel').textContent=[
-    '本地处理至发单　'+duration(t.prep),'交易 WS 发出至回执　'+duration(t.rpc),
-    '点击至面板收到回执　'+duration(localAck&&localAck.id===row?.id?localAck.ms:null),
-    '交易所受理至首笔成交　'+duration(t.firstFill-t.created),
-    '交易所受理至全部成交　'+duration(t.filledAt-t.created)
-  ].join('\n');
+  el('timingPanel').textContent=row?orderDetails(row):'';
   const actual=n=>Number(n)>0?clean(n):'—';
   el('lastAction').textContent='上一单'+(row?' · '+row.direction+' '+clean(row.quantity)+' '+selection.base:'');
   el('lastPriceLabel').textContent=row?.status==='FILLED'&&Number(row.average)>0?'成交均价':'委托价';
@@ -430,7 +448,7 @@ async function books(){
   try{const b=await api('book',{qty:locked,mode:match.value});if(version===selection.version){if(ordersRevision!==b.ordersRevision&&!orderRefreshTimer){
       orderRefreshTimer=setTimeout(()=>{orderRefreshTimer=null;updateHistory()},400);
     }
-    stopState={...b.stop,offline:!!b.stop?.roe&&!b.privateReady};if(stopState.roe&&!b.privateReady&&!stopState.status)stopState.status="账户推送断开 · 保护待核对";channelIssues=b.issues||{};renderIssues();
+    positionSizes=b.positionSizes||{};stopState={...b.stop,offline:!!b.stop?.roe&&!b.privateReady};if(stopState.roe&&!b.privateReady&&!stopState.status)stopState.status="账户推送断开 · 保护待核对";channelIssues=b.issues||{};renderIssues();
     if(b.usage){
       const u=b.usage;
       el('connection').title='最近 REST 回包的 IP 用量（1 分钟）：'+(u.weight??'—')+
@@ -485,8 +503,11 @@ async function act(k){
   press(el(k));
   busy=true;revision++;render();el('result').textContent='正在提交…';
   try{const r=await api('trade',{key:k,qty:locked,mode:match.value});
-    if(r.orderId)localAck={id:r.orderId,ms:Math.round(performance.now()-started)};
-    el('result').textContent=r.message+' · 操作耗时 '+Math.round(performance.now()-started)+' ms'}
+    if(r.orderId){
+      receipts.set(r.orderId,{ms:Math.round(performance.now()-started)});
+      if(receipts.size>200)receipts.delete(receipts.keys().next().value);
+    }
+    el('result').textContent=(r.orderId||k==='cancel')?'':r.message}
   catch(e){el('result').textContent=e.message}
   finally{busy=false;liveCloses=null;stateAt=0;revision++;render();refresh();updateHistory()}
 }
@@ -517,7 +538,18 @@ function renderOrders(rows,active){
         clean(row.quantity),clean(row.filled),Number(row.price)>0?clean(row.price):'—',
         Number(row.average)>0?clean(row.average):'—',statuses[row.status]||row.status];
       for(const value of cells){const td=document.createElement('td');td.textContent=value;tr.append(td)}
-      body.append(tr);
+      const cell=document.createElement('td'),toggle=document.createElement('button');
+      toggle.type='button';toggle.textContent='ⓘ';toggle.setAttribute('aria-label','查看订单 '+row.id+' 详情');toggle.className='row-details';cell.append(toggle);tr.append(cell);
+      const extra=document.createElement('tr'),description=document.createElement('td');
+      description.colSpan=cells.length+1;description.textContent=orderDetails(row);extra.append(description);
+      extra.className='detail-row';extra.hidden=!expandedOrders.has(row.id);
+      toggle.setAttribute('aria-expanded',String(!extra.hidden));
+      toggle.onclick=()=>{
+        extra.hidden=!extra.hidden;
+        if(extra.hidden)expandedOrders.delete(row.id);else expandedOrders.add(row.id);
+        toggle.setAttribute('aria-expanded',String(!extra.hidden));
+      };
+      body.append(tr,extra);
     }
     el(active?'openOrders':'orders').replaceChildren(body);el(active?'openStatus':'historyStatus').textContent=rows.length?'':(active?'暂无挂单':'暂无订单');
 }
@@ -532,10 +564,10 @@ async function updateHistory(force=false){
   }catch(e){if(request===historyRequest)el('historyStatus').textContent=e.message?'历史订单更新失败 · '+e.message:''}
 }
 function installSelection(current){
-  localAck=null;showLastOrder(null);el('result').textContent='';
+  receipts.clear();expandedOrders.clear();showLastOrder(null);el('result').textContent='';
   for(const [node,timer] of sweepTimers){clearTimeout(timer);node.classList.remove('sweep')}
   sweepTimers.clear();
-  disarm();stopState={};endStopEdit();
+  disarm();positionSizes={};stopState={};endStopEdit();
   channelIssues={};requestIssues={};renderIssues();
   ordersRevision=null;clearTimeout(orderRefreshTimer);orderRefreshTimer=null;
   liveCloses=null;tradingReady=false;
@@ -697,7 +729,7 @@ window.addEventListener('blur',disarm);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)disarm()});
 document.addEventListener('pointerdown',e=>{if(e.target!==exitButton)disarm()},true);
 const helpText={
-  timingToggle:'查看当前订单的本地处理、回执和成交耗时。缺少时间记录时显示 —。',
+  timingToggle:'查看当前订单号、挂价方式、成交信息和分段耗时。缺少时间记录时显示 —。',
   symbol:'打开合约搜索。点击搜索结果切换合约，切换后需要重新确认每单数量。',
   dismissPicker:'关闭合约搜索，返回当前合约。',
   q:'Q · 以锁定数量和当前挂价方式买入开多，直接提交。',
@@ -718,6 +750,7 @@ const helpText={
 };
 const profileHelp={'启动':'验证并切换到该密钥配置。','关闭':'停用当前账户，断开该账户的交易连接。','改名':'编辑此配置在本机的显示名称。','删除':'删除本机保存的这组密钥，需要先停用。','保存':'保存新的配置名称。','取消':'放弃改名。'};
 function helpFor(node){
+  if(node.classList.contains('row-details'))return '展开或收起这笔订单的委托、成交与耗时详情。';
   if(node.id==='move')return '买一与卖一中间价的 3 秒涨跌。当前亮灯阈值：'+node.dataset.limit+'。取近期绝对涨跌的第 95 百分位与 0.02% 中的较大值，有合约规格时还要求至少两跳。满 30 个历史样本后启用；涨亮青、跌亮红，同向幅度低于阈值的 80% 时熄灭。';
   if(node.dataset.lev)return '将当前合约杠杆设置为 '+node.dataset.lev+'×，点击即应用。';
   if(node.closest('#symbols'))return '切换至 '+node.textContent+'，重新加载该合约的盘口、仓位和挂单。';
