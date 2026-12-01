@@ -446,7 +446,7 @@ function showLastOrder(row,uncertain=false){
 async function books(){
   const version=selection.version, rev=revision, lockRev=lockRevision;
   try{const b=await api('book',{qty:locked,mode:match.value});if(version===selection.version){if(ordersRevision!==b.ordersRevision&&!orderRefreshTimer){
-      orderRefreshTimer=setTimeout(()=>{orderRefreshTimer=null;updateHistory()},400);
+      orderRefreshTimer=setTimeout(()=>{orderRefreshTimer=null;updateHistory()},0);
     }
     positionSizes=b.positionSizes||{};stopState={...b.stop,offline:!!b.stop?.roe&&!b.privateReady};if(stopState.roe&&!b.privateReady&&!stopState.status)stopState.status="账户推送断开 · 保护待核对";channelIssues=b.issues||{};renderIssues();
     if(b.usage){

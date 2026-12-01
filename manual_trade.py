@@ -507,6 +507,8 @@ class Panel:
         row["priceMatch"] = raw.get("priceMatch") or (previous[1].get("priceMatch") if previous else None)
         row["timing"] = timing
         # A minimal ACK has no exchange timestamp. The first exchange update wins.
+        if previous is None or previous[1] != row:
+            self.orders_revision += 1
         self.order_cache[key] = (0 if ack and row["status"] == "NEW" else stamp, row)
         if key == self.tracked_id or (self.tracked_id is None and raw.get("clientOrderId","").startswith(PREFIX)
                                       and (not self.last_order or int(key) >= int(self.last_order["id"]))):
@@ -531,6 +533,7 @@ class Panel:
                         for key, value in before.items():
                             if key not in seen and self.order_cache.get(key) is value:
                                 del self.order_cache[key]
+                                self.orders_revision += 1
                         for order in orders + opens:
                             self.record_order(order, order.get("updateTime", order["time"]))
                     self.history_warning = ""
