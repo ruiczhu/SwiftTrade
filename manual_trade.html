@@ -111,7 +111,7 @@ select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg
 .grid[data-locked="true"] button:enabled kbd{background:var(--ink);color:white;border-color:var(--ink)}
 .grid[data-locked="true"] button:enabled{box-shadow:inset 0 0 0 2px #ffffff75}
 .grid[data-locked="true"] button:disabled{box-shadow:inset 0 1px 0 #ffffff40}
-#manualLock{min-width:9em}
+#manualLock{min-width:6em}
 #keyDialog{width:min(500px,94vw);max-height:85dvh;overflow:auto}
 .dialog-head,.profile-row{display:flex;align-items:center;gap:6px}
 .dialog-head{justify-content:space-between;margin-bottom:14px}.dialog-head h2{margin:0}
@@ -174,6 +174,11 @@ select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg
 #timingPanel{background:var(--panel);padding:7px 10px;font-size:12px;white-space:pre-line}
 .row-details{font-size:11px;padding:2px 6px}.detail-row td{white-space:pre-line;text-align:left;background:var(--panel);color:var(--text);line-height:1.6}
 #timingToggle,.row-details{width:26px;height:26px;padding:0;line-height:1;font:600 16px/1 system-ui}
+#tradeArea[data-manual-locked=true] .grid :is(#q,#w,#a,#s):disabled,
+#tradeArea[data-manual-locked=true] :is(#cancel,#flatten){background-color:#363a45;color:#eceef3;border-color:#535864}
+#tradeArea[data-manual-locked=true] .grid kbd{opacity:.55}
+#tradeArea[data-manual-locked=true] .grid button .stop-price:not([data-tone=confirmed],[data-tone=pending],[data-tone=danger]){color:#d1d5df}
+#manualLock[aria-pressed=true]{background:#b3a6ff;color:#171327;border-color:#d2c9ff}
 </style>
 <div id="marketAlert" aria-hidden="true"></div><main>
 <header><h1><button id="symbol" aria-label="选择合约" aria-haspopup="dialog">—</button></h1><small>U 本位 · 实盘</small>
@@ -185,7 +190,7 @@ select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg
 <button id="saveProfile">保存</button> <button type="button" id="cancelAdd">取消</button></form><p id="profileMessage" role="status"></p></dialog>
 <div class="wallet"><span title="含未实现盈亏">合约钱包权益 <strong id="equity">—</strong></span><span>钱包余额 <b id="balance">—</b></span></div>
 <div id="lights" aria-label="行情指标"><small id="move"></small><small id="flow"></small><small id="slip"></small></div>
-<div class="layout"><section><div id="tradeContext"></div><div class="settings">
+<div class="layout"><section id="tradeArea"><div id="tradeContext"></div><div class="settings">
 <label>委托挂价<select id="match"><option value="QUEUE">同向 1</option><option value="QUEUE_5">同向 5</option><option value="OPPONENT">对手 1</option><option value="OPPONENT_5">对手 5</option></select></label>
 <div><span class="lever-label" id="levLabel">合约杠杆</span>
 <div class="lever-buttons" role="group" aria-labelledby="levLabel">
@@ -197,7 +202,7 @@ select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg
 <button id="q" disabled>开多<b class="trade-amount">—</b><kbd>Q</kbd><span></span></button><button class="short" id="w" disabled>开空<b class="trade-amount">—</b><kbd>W</kbd><span></span></button>
 <button id="a" disabled>平多<b class="trade-amount">—</b><kbd>A</kbd><span></span></button><button class="short" id="s" disabled>平空<b class="trade-amount">—</b><kbd>S</kbd><span></span></button>
 </div>
-<div class="trade-tools"><button id="cancel" class="cancel">撤最近挂单<kbd>Space</kbd></button><button id="flatten">⏻ 双向全平</button><button id="manualLock" aria-pressed="false"><span>锁定交易</span><kbd>L</kbd></button></div>
+<div class="trade-tools"><button id="cancel" class="cancel">撤最近挂单<kbd>Space</kbd></button><button id="flatten">⏻ 双向全平</button><button id="manualLock" aria-pressed="false"><span>锁定</span><kbd>L</kbd></button></div>
 
 <section id="lastOrder" aria-label="上一单"><div><small id="lastAction">上一单</small><span id="lastProgress">暂无记录</span></div><div class="order-price"><small id="lastPriceLabel">委托价</small><strong id="lastPrice">—</strong></div><button id="timingToggle" aria-expanded="false" aria-controls="timingPanel" aria-label="查看上一单详情" disabled>ⓘ</button><div id="fillBar" aria-hidden="true"><i></i></div></section>
 <div id="timingPanel" hidden></div>
@@ -251,7 +256,7 @@ async function api(path,data){
   if(path!=='book')delete requestIssues[requestLabels[path]||path];
   return out;
 }
-let manualLocked=true, lockPending=false, lockRevision=0, refreshing=false;
+let manualLocked=null, lockPending=false, lockRevision=0, refreshing=false;
 let walletAt=0, liveCloses=null, tradingReady=false;
 function showWallet(wallet){
   if(!wallet||wallet.readAt===walletAt)return;
@@ -276,10 +281,11 @@ function render(){
   }
   document.querySelector('.grid').dataset.locked=String(Boolean(locked));
   const lockButton=el('manualLock');
-  lockButton.disabled=busy||lockPending||!selection.symbol;
-  lockButton.setAttribute('aria-pressed',String(manualLocked));
-  lockButton.querySelector('span').textContent=manualLocked?'解锁交易':'锁定交易';
-  const guarded=manualLocked||lockPending;
+  lockButton.disabled=busy||lockPending||manualLocked===null||!selection.symbol;
+  lockButton.setAttribute('aria-pressed',manualLocked===null?'mixed':String(manualLocked));
+  el('tradeArea').dataset.manualLocked=String(manualLocked===true);
+  lockButton.querySelector('span').textContent=manualLocked===null?'待确认':manualLocked?'解锁':'锁定';
+  const guarded=manualLocked!==false||lockPending;
   const unavailable=guarded||busy||!activeProfile||!selection.symbol;
   el('flatten').disabled=unavailable||!tradingReady;
   if(el('flatten').disabled&&(armTimer||holdTimer))disarm();
@@ -459,13 +465,13 @@ async function books(){
     ordersRevision=b.ordersRevision;liveCloses=b.closes;tradingReady=b.tradingReady;if(!lockPending&&lockRevision===lockRev)manualLocked=b.locked;
     if(rev===revision){detail=b.preview||null;stateAt=detail?Date.now():0}
     el('connection').textContent=(activeProfile?(tradingReady?'交易 WS 已连接':'交易 WS 连接中'):'未启用账户')+' · WS Ping '+(b.pingMs==null?'—':b.pingMs+' ms')+(activeProfile?' · '+(b.privateReady?'账户推送已连接':'账户快照'):'');bookAt=b.bids?Date.now()-b.age:0;showWallet(b.wallet);bookView(b)}}
-  catch(e){if(version===selection.version){bookAt=0;liveCloses=null;tradingReady=false;stopState={...stopState,offline:true,status:'连接中断 · 保护待确认'};el('connection').textContent='本地连接中断';bookView({})}}
+  catch(e){if(version===selection.version){if(!lockPending&&lockRevision===lockRev)manualLocked=null;bookAt=0;liveCloses=null;tradingReady=false;stopState={...stopState,offline:true,status:'连接中断 · 保护待确认'};el('connection').textContent='本地连接中断';bookView({})}}
   render();setTimeout(books,100);
 }
 const match=el('match'), levButtons=document.querySelectorAll('[data-lev]');
 let currentLev='',maxLev=0;
 async function setLeverage(value){
-  if(manualLocked||lockPending||busy||searching()||!selection.symbol)return;
+  if(manualLocked!==false||lockPending||busy||searching()||!selection.symbol)return;
   if(currentLev===value){render();return}
   busy=true;revision++;stateAt=0;render();el('result').textContent='正在设置 '+value+'× 杠杆…';
   try{
@@ -679,7 +685,7 @@ el('manualLock').onclick=async()=>{
   if(lockPending||busy)return;
   press(el('manualLock'));++lockRevision;lockPending=true;render();
   try{manualLocked=(await api('lock',{locked:!manualLocked})).locked}
-  catch(e){manualLocked=true;el('result').textContent=e.message}
+  catch(e){manualLocked=null;el('result').textContent=e.message}
   finally{++lockRevision;lockPending=false;render()}
 };
 el('reload').onclick=async()=>{
@@ -694,7 +700,7 @@ const stopInput=el('stopValue'),exitButton=el('flatten');
 function endStopEdit(){stopInput.hidden=true;el('stopEdit').hidden=false}
 el('stopEdit').onclick=()=>{stopInput.value=stopState.roe||'';el('stopEdit').hidden=true;stopInput.hidden=false;stopInput.focus();stopInput.select()};
 async function saveStop(value){
-  if(busy||manualLocked||lockPending)return;
+  if(busy||manualLocked!==false||lockPending)return;
   busy=true;endStopEdit();stopState={...stopState,status:'更新中'};render();
   try{stopState=await api('stop',{value})}catch(e){el('result').textContent=e.message}
   finally{busy=false;render()}
