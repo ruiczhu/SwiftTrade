@@ -178,12 +178,14 @@ class LivePositions:
         self.seen = {}
         self.position_time = {}
         self.pending_fills = {}
+        self.cancel_gaps = {}
 
     def connection(self, connected):
         with self.lock:
             self.known_legs.clear()
             self.position_time.clear()
             self.pending_fills.clear()
+            self.cancel_gaps.clear()
             self.connected = connected
             self.version += 1
             self.synced = 0
@@ -202,7 +204,19 @@ class LivePositions:
             self.known_legs = {"LONG","SHORT"}
             self.orders = {int(o["orderId"]): o for o in orders}
             self.pending_fills.clear()
+            self.cancel_gaps.clear()
             self.synced = time.monotonic()
+
+    def canceled(self, order_id, receipt):
+        with self.lock:
+            self.version += 1
+            old = self.orders.pop(order_id,None)
+            if old and (old["side"],old["positionSide"]) in (("SELL","LONG"),("BUY","SHORT")):
+                final = Decimal(receipt.get("executedQty",old["executedQty"]))
+                stamp = int(receipt.get("updateTime") or 0)
+                if final>Decimal(old["executedQty"]) and (not stamp or stamp>self.position_time.get(old["positionSide"],0)):
+                    self.cancel_gaps[order_id] = (old["positionSide"],stamp,final,Decimal(old["executedQty"]))
+            self.seen[order_id] = "terminal"
 
     def accepted(self, order_id, client, leg, side, qty):
         with self.lock:
@@ -223,6 +237,7 @@ class LivePositions:
                         if stamp < self.position_time.get(leg,0):
                             continue
                         self.position_time[leg] = stamp
+                        self.cancel_gaps = {i:g for i,g in self.cancel_gaps.items() if g[0]!=leg or g[1]>stamp}
                         self.pending_fills = {key:v for key,v in self.pending_fills.items()
                                                     if v[0]!=leg or v[1]>stamp}
                         self.known_legs.add(leg)
@@ -233,11 +248,15 @@ class LivePositions:
                     return
                 self.version += 1
                 order_id = int(o["i"])
-                self.seen[order_id] = True
+                if order_id in self.cancel_gaps and o["x"]=="TRADE":
+                    leg,stamp,final,seen = self.cancel_gaps[order_id]
+                    self.cancel_gaps[order_id] = (leg,stamp,final,max(seen,Decimal(o["z"])))
+                terminal = self.seen.get(order_id)=="terminal" or o["X"] not in ("NEW","PARTIALLY_FILLED")
+                self.seen[order_id] = "terminal" if terminal else True
                 if len(self.seen)>1024:
                     self.seen.pop(next(iter(self.seen)))
                 self.latest_seen = max(self.latest_seen, order_id)
-                if o["X"] in ("NEW", "PARTIALLY_FILLED"):
+                if not terminal:
                     self.orders[order_id] = dict(orderId=order_id, clientOrderId=o["c"],
                         positionSide=o["ps"], side=o["S"], origQty=o["q"], executedQty=o["z"])
                 else:
@@ -260,6 +279,11 @@ class LivePositions:
             if delta>0:
                 entry = (abs(amount)*entry+delta*price)/size
             legs[leg] = (str(size if leg=="LONG" else -size),str(entry if size else 0))
+        for leg,_,final,seen in self.cancel_gaps.values():
+            if leg in legs and final>seen:
+                held,entry=legs[leg]
+                size=max(Decimal(0),abs(Decimal(held))-(final-seen))
+                legs[leg]=(str(size if leg=="LONG" else -size),entry)
         return legs
 
     def position_sizes(self):

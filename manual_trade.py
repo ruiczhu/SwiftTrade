@@ -156,6 +156,7 @@ class Panel:
         self.last_action = 0
         self.market = Market(api, symbol)
         self.live = LivePositions(symbol)
+        self.orders_checked_at = 0
         self.orders_revision = 0
         self.orders_lock = threading.Lock()
         self.history_lock = threading.Lock()
@@ -182,7 +183,8 @@ class Panel:
     def settings(self):
         if self.spec and time.monotonic() - self.spec_time < 300:
             return self.spec
-        self.api.sync()
+        if not self.api.clock_version:
+            self.api.sync()
         specs = self.api.exchange_info()["symbols"]
         spec = next((s for s in specs if s["symbol"] == self.symbol), {})
         if spec.get("status") != "TRADING":
@@ -251,9 +253,10 @@ class Panel:
         version = self.live.version
         positions = self.private("/fapi/v3/positionRisk")
         live = self.live.snapshot()
-        reuse_orders = (live is not None and self.updated > self.last_action
-                       and live[2] >= self.latest_ack and time.monotonic() - self.live.synced < 65)
+        reuse_orders = live is not None and not self.unknown and time.monotonic()-self.orders_checked_at < 900
         orders = live[1] if reuse_orders else self.private("/fapi/v1/openOrders", symbol=self.symbol)
+        if not reuse_orders:
+            self.orders_checked_at = time.monotonic()
         current = [p for p in positions if p["symbol"] == self.symbol and D(p["positionAmt"])]
         state = dict(spec, positions=current, orders=orders, available=D(asset["availableBalance"]),
                      crossEquity=D(asset["crossWalletBalance"]) + D(asset["crossUnPnl"]),
@@ -392,21 +395,28 @@ class Panel:
                         if row["status"] not in ("NEW","PARTIALLY_FILLED"):
                             by_id.pop(oid,None)
                         elif row.get("client","").startswith(PREFIX):
-                            by_id[oid] = dict(orderId=oid,clientOrderId=row["client"])
+                            side,leg = next((pair for key,pair in ACTIONS.items()
+                                             if {"q":"开多","w":"开空","a":"平多","s":"平空"}[key]==row["direction"]),("",""))
+                            by_id[oid] = dict(orderId=oid,clientOrderId=row["client"],side=side,positionSide=leg,
+                                              origQty=row["quantity"],executedQty=row["filled"])
                 own = list(by_id.values())
                 if not own:
                     raise ValueError("没有本工具可撤的挂单")
                 order = max(own, key=lambda o: int(o["orderId"]))
-                try:
-                    receipt = self.api.cancel(self.symbol, order["clientOrderId"])
-                    if isinstance(receipt, dict) and receipt.get("status") == "CANCELED":
-                        stamp = receipt.get("updateTime") or int(time.time() * 1000)
-                        with self.orders_lock:
-                            self.tracked_id = str(order["orderId"])
-                            self.record_order({"time": stamp, **receipt, "_cancelReceipt":True}, stamp)
-                            self.last_order = self.order_cache.get(self.tracked_id, (0,self.last_order))[1]
-                finally:
-                    self.live.invalidate()
+                receipt = self.api.cancel(self.symbol, order["clientOrderId"])
+                if isinstance(receipt,dict) and receipt.get("status")=="CANCELED":
+                    oid = str(order["orderId"])
+                    stamp = receipt.get("updateTime") or int(time.time()*1000)
+                    with self.orders_lock:
+                        old = self.order_cache.get(oid,(0,{}))[1]
+                        raw = dict(order,time=old.get("time",stamp),price=old.get("price","0"),
+                                   avgPrice=old.get("average","0"),_cancelReceipt=True)
+                        raw.update(receipt)
+                        self.record_order(raw,stamp)
+                        self.tracked_id = oid
+                        self.last_order = self.order_cache[oid][1]
+                    self.live.canceled(int(oid),receipt)
+                    self.close_reservations.pop(oid,None)
                 return f"已撤单 #{order['orderId']}"
             if key not in ACTIONS:
                 raise ValueError("无效操作")
@@ -500,7 +510,7 @@ class Panel:
                       ("SELL", "SHORT"): "开空", ("BUY", "SHORT"): "平空"}
         return [dict(id=str(o["orderId"]), time=o["time"], direction=directions.get((o["side"], o["positionSide"]),
                      "买入" if o["side"] == "BUY" else "卖出"), quantity=o["origQty"],
-                     filled=o["executedQty"], price=o["price"], average=o["avgPrice"], status=o["status"])
+                     filled=o["executedQty"], price=o["price"], average=o.get("avgPrice","0"), status=o["status"])
                 for o in sorted(orders, key=lambda row: (row["time"], row["orderId"]), reverse=True)]
 
     def pushed_order(self, event):
@@ -863,6 +873,12 @@ def main():
                         data.update(locked=manual_lock, wallet=panel.wallet, closes=panel.close_details(payload.get("qty")),
                                     ordersRevision=panel.orders_revision, pingMs=panel.api.trading.ping_ms,
                                     tradingReady=bool(panel.api.key) and panel.api.trading.ready, privateReady=session.connected)
+                        if payload.get("recovered") is True:
+                            error_log.logger.warning("浏览器与本地交易服务连接已恢复")
+                        gray = payload.get("gray")
+                        if isinstance(gray,str) and gray and re.fullmatch(r"[一-龥|]{1,64}",gray):
+                            error_log.logger.info("平仓键状态 %s %s，仓位 %s，可平 %s",panel.symbol,gray,
+                                                  data["positionSizes"],data["closes"])
                         state = panel.state
                         mode = payload.get("mode", "QUEUE")
                         levels = 5 if mode.endswith("_5") else 1
@@ -888,7 +904,9 @@ def main():
     url = origin + "/#" + token
     chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
     if chrome.exists():
-        subprocess.Popen([str(chrome), "--app=" + url, "--window-size=790,580"],
+        subprocess.Popen([str(chrome), "--user-data-dir=" + str(STORE / "Browser"),
+                          "--no-first-run", "--no-default-browser-check",
+                          "--window-size=500,550", "--app=" + url],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
         webbrowser.open(url)

@@ -8,7 +8,7 @@ if ! .venv/bin/python -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/d
   fi
   python3 -m venv .venv
 fi
-if ! .venv/bin/python -c 'from importlib.metadata import version; import websockets.sync.client, python_socks; assert version("websockets") == "16.1.1"'; then
+if ! .venv/bin/python -c 'from importlib.metadata import version; import websockets.sync.client, python_socks; from keyring.backends.macOS import Keyring; assert version("websockets") == "16.1.1"'; then
   echo '正在安装 SwiftTrade 依赖…'
   .venv/bin/python -m pip install -r requirements.txt
 fi

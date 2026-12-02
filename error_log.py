@@ -8,6 +8,7 @@ from pathlib import Path
 DIRECTORY = Path.home() / "Library" / "Logs" / "SwiftTrade"
 logger = logging.getLogger("swifttrade.errors")
 logger.propagate = False
+logger.setLevel(logging.INFO)
 
 
 def initialize():
