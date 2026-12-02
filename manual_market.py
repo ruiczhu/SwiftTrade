@@ -72,6 +72,8 @@ class Market:
                         try:
                             event = json.loads(ws.recv(timeout=15))["data"]
                         except TimeoutError:
+                            if "@depth" in path:
+                                raise TimeoutError("连续 15 秒未收到盘口，重新连接")
                             continue
                         delay = 2
                         if event["s"] != self.symbol:

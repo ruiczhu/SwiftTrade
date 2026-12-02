@@ -14,7 +14,7 @@ from uuid import uuid4
 import error_log
 from exchange import READ_BACKOFF, Binance, ExchangeError, diagnostic
 from manual_market import Market
-from protection import Protection, lot_token
+from lot_ledger import LotLedger, lot_token
 from profiles import Profiles, STORE
 from trade_socket import TradeSocket, UserStream, LivePositions
 
@@ -319,20 +319,18 @@ class Panel:
         if snapshot is None or not state or time.monotonic() - self.updated > 75:
             return None
         legs, orders, _ = snapshot
-        book = self.market.snapshot()
-        if not book.get("bids"):
-            return None
-        positions = [dict(positionSide=leg, positionAmt=size) for leg, (size, _) in legs.items()]
-        live_state = dict(state, positions=positions, orders=orders)
         details = {}
         for key in ("a", "s"):
-            _, leg = ACTIONS[key]
-            _, held, maximum = self.metrics(live_state, book, key)
+            side, leg = ACTIONS[key]
+            held = abs(D(legs.get(leg,("0","0"))[0]))
+            pending = sum(D(o["origQty"])-D(o["executedQty"]) for o in orders
+                          if o["side"]==side and o["positionSide"]==leg)
+            maximum = max(D(0),min(state["maximum"],held-pending))
             details[key] = dict(held=str(held), maximum=str(maximum),
                                 cost=legs[leg][1] if held else None)
         return details
 
-    def flatten(self, protection):
+    def flatten(self):
         symbol = self.symbol
         def positions():
             return [p for p in self.api.account_socket.request("v2/account.position",dict(symbol=symbol))
@@ -341,14 +339,14 @@ class Panel:
             return (order["side"],order["positionSide"]) in (("BUY","LONG"),("SELL","SHORT"))
         def ordinary():
             return self.private("/fapi/v1/openOrders",symbol=symbol)
-        with protection.operation:
+        with self.lock:
             self.settings()
             if self.unknown:
                 raise ValueError("有待核对委托，请先核实")
             try:
-                for o in protection.algos(symbol):
+                for o in self.private("/fapi/v1/openAlgoOrders",symbol=symbol):
                     if opening(o):
-                        protection.cancel(o)
+                        self.api._request("/fapi/v1/algoOrder",dict(algoId=o["algoId"]),method="DELETE",signed=True)
                 for o in ordinary():
                     self.api.cancel(symbol,o["clientOrderId"])
                 errors = []
@@ -370,13 +368,12 @@ class Panel:
                 remaining = positions()
                 if remaining or errors:
                     return "退出待核对 · "+ " / ".join([p["positionSide"]+" "+p["positionAmt"] for p in remaining]+errors)
-                if ordinary() or any(opening(o) for o in protection.algos(symbol)):
+                if ordinary() or any(opening(o) for o in self.private("/fapi/v1/openAlgoOrders",symbol=symbol)):
                     return "退出待核对 · 仍有挂单"
                 return "已全平"
             finally:
                 self.live.invalidate()
                 self.last_action = time.monotonic()
-                protection.notify(symbol)
 
     def trade(self, key, value, mode="QUEUE", lot=None, market=False):
         start = time.monotonic_ns()
@@ -642,7 +639,7 @@ class ContractSession:
         self.catalog = {}
         self.catalog_time = 0
         self.pending = {}
-        self.protection = None
+        self.ledger = None
         self.stream_lock = threading.Lock()
         self.connected = False
 
@@ -650,8 +647,8 @@ class ContractSession:
         with self.stream_lock:
             self.connected = connected
             self.active[1].live.connection(connected)
-            if self.protection:
-                self.protection.connection(connected)
+            if self.ledger:
+                self.ledger.connection(connected)
             if connected:
                 panel = self.active[1]
                 with panel.orders_lock:
@@ -666,8 +663,8 @@ class ContractSession:
                     self.api.config = None
                 panel.spec_time = 0
             panel.live.event(event)
-            if self.protection:
-                self.protection.event(event)
+            if self.ledger:
+                self.ledger.event(event)
             if event.get("e") == "ORDER_TRADE_UPDATE" and event["o"]["s"] == panel.symbol:
                 panel.pushed_order(event)
 
@@ -711,8 +708,8 @@ class ContractSession:
                         new.live.connection(self.connected)
                         self.active = (self.active[0] + 1, new)
                     new.market.start()
-                    if self.protection:
-                        self.protection.notify(target)
+                    if self.ledger:
+                        self.ledger.notify(target)
                 return self.selection()
             if path == "/leverage":
                 return dict(message=panel.change_leverage(payload.get("value")))
@@ -720,7 +717,7 @@ class ContractSession:
             lot = payload.get("lot")
             qty = payload.get("qty")
             if lot:
-                rows = self.protection.view(panel.symbol)
+                rows = self.ledger.view(panel.symbol)
                 leg = {"a":"LONG","s":"SHORT"}.get(payload["key"])
                 row = next((r for r in rows["lots"] if r["id"]==lot and r["leg"]==leg),None)
                 if not rows["ready"] or not row:
@@ -733,7 +730,7 @@ class ContractSession:
                 qty = row["qty"]
             message = panel.trade(payload["key"], qty, payload.get("mode", "QUEUE"),lot,payload.get("market") is True)
             if lot and panel.latest_ack != before:
-                self.protection.bind_close(panel.symbol,str(panel.latest_ack),lot)
+                self.ledger.bind_close(panel.symbol,str(panel.latest_ack),lot)
             return dict(message=message, orderId=str(panel.latest_ack) if panel.latest_ack != before else None)
         finally:
             self.operations.release()
@@ -744,8 +741,8 @@ def start_streams(session):
     stream = UserStream(session.api, session.event, session.connection)
     if session.api.key:
         threading.Thread(target=session.api.trading.maintain, daemon=True).start()
-        session.protection = Protection(session.api)
-        session.protection.notify(session.active[1].symbol)
+        session.ledger = LotLedger(session.api)
+        session.ledger.notify(session.active[1].symbol)
         threading.Thread(target=session.api.account_socket.maintain, daemon=True).start()
         threading.Thread(target=stream.run, daemon=True).start()
     return stream
@@ -793,20 +790,13 @@ def main():
                         raise ValueError("交易锁状态无效")
                     manual_lock = payload["locked"]
                     return dict(locked=manual_lock)
-                if manual_lock and self.path in ("/trade","/leverage","/stop","/flatten"):
+                if manual_lock and self.path in ("/trade","/leverage","/flatten"):
                     raise ValueError("手动锁已开启")
                 if self.path != "/profiles":
                     if not panel.api.key and self.path != "/select":
                         raise ValueError("请先启用密钥配置")
-                    if self.path == "/stop":
-                        value = payload.get("value")
-                        method = payload.get("stopMode","roe")
-                        pattern = r"[0-9]{1,14}(?:\.[0-9]{1,12})?" if method=="price" else r"[0-9]{1,3}(?:\.[0-9]{1,4})?"
-                        if method not in ("price","roe") or not isinstance(value,str) or (value and not re.fullmatch(pattern,value)):
-                            raise ValueError("请输入有效的触发价或 ROE 百分比")
-                        return session.protection.configure(panel.symbol,value,payload.get("ids"),method,panel.market.snapshot)
                     if self.path == "/flatten":
-                        return dict(message=panel.flatten(session.protection))
+                        return dict(message=panel.flatten())
                     result = session.operate(self.path, payload)
                     if self.path == "/select":
                         result["profile"] = profiles.active()
@@ -837,8 +827,8 @@ def main():
                     selected.unknown = new.pending.get(panel.symbol)
                     profiles.select(name)
                     user_stream.stopped.set()
-                    if session.protection:
-                        session.protection.close()
+                    if session.ledger:
+                        session.ledger.close()
                     panel.market.stopped.set()
                     session.api.trading.close()
                     session.api.account_socket.close()
@@ -864,7 +854,7 @@ def main():
                     data = dict(symbols=sorted(session.contracts(payload.get("force") is True)))
                 elif self.path == "/current":
                     data = dict(**session.selection(), profile=profiles.active())
-                elif self.path in ("/trade", "/leverage", "/select", "/profiles", "/lock", "/stop", "/flatten"):
+                elif self.path in ("/trade", "/leverage", "/select", "/profiles", "/lock", "/flatten"):
                     data = self.change(payload)
                 elif self.path == "/history":
                     panel = session.checked(payload)
@@ -872,8 +862,8 @@ def main():
                 elif self.path in ("/book", "/state"):
                     panel = session.checked(payload)
                     if self.path == "/state":
-                        if session.protection and payload.get("force") is True:
-                            session.protection.notify(panel.symbol)
+                        if session.ledger and payload.get("force") is True:
+                            session.ledger.notify(panel.symbol)
                         data = panel.overview(payload.get("qty"), payload.get("mode","QUEUE"), payload.get("force") is True)
                     else:
                         data = panel.market.snapshot()
@@ -890,8 +880,10 @@ def main():
                             if lights["limit"] is not None:
                                 lights["limit"] = max(lights["limit"],float(200 * panel.spec["tick"] / midpoint))
                             data["lights"] = lights
-                        data["positionSizes"] = panel.live.position_sizes()
-                        data["stop"] = session.protection.view(panel.symbol) if session.protection else {}
+                        data["positionSizes"] = ({p["positionSide"]:p["positionAmt"] for p in panel.state["positions"]}
+                                                 if panel.state else {})
+                        data["positionSizes"].update(panel.live.position_sizes())
+                        data["ledger"] = session.ledger.view(panel.symbol) if session.ledger else {}
                         with panel.orders_lock:
                             data["lastOrder"] = panel.last_order
                         data["orderUncertain"] = bool(panel.unknown)
@@ -934,8 +926,8 @@ def main():
         pass
     finally:
         user_stream.stopped.set()
-        if session.protection:
-            session.protection.close()
+        if session.ledger:
+            session.ledger.close()
         session.api.trading.close()
         session.api.account_socket.close()
         server.server_close()

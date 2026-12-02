@@ -177,13 +177,13 @@ class LivePositions:
         self.latest_seen = 0
         self.seen = {}
         self.position_time = {}
-        self.unreflected_closes = {}
+        self.pending_fills = {}
 
     def connection(self, connected):
         with self.lock:
             self.known_legs.clear()
             self.position_time.clear()
-            self.unreflected_closes.clear()
+            self.pending_fills.clear()
             self.connected = connected
             self.version += 1
             self.synced = 0
@@ -201,7 +201,7 @@ class LivePositions:
             self.legs = {p["positionSide"]: (p["positionAmt"], p["entryPrice"]) for p in positions}
             self.known_legs = {"LONG","SHORT"}
             self.orders = {int(o["orderId"]): o for o in orders}
-            self.unreflected_closes.clear()
+            self.pending_fills.clear()
             self.synced = time.monotonic()
 
     def accepted(self, order_id, client, leg, side, qty):
@@ -220,8 +220,10 @@ class LivePositions:
                         self.version += 1
                         leg = p["ps"]
                         stamp = event.get("T",0)
+                        if stamp < self.position_time.get(leg,0):
+                            continue
                         self.position_time[leg] = stamp
-                        self.unreflected_closes = {key:v for key,v in self.unreflected_closes.items()
+                        self.pending_fills = {key:v for key,v in self.pending_fills.items()
                                                     if v[0]!=leg or v[1]>stamp}
                         self.known_legs.add(leg)
                         self.legs[p["ps"]] = (p["pa"], p["ep"])
@@ -241,23 +243,31 @@ class LivePositions:
                 else:
                     self.orders.pop(order_id, None)
                 # Position and order events can arrive separately on a partial/full close.
-                if o["x"] == "TRADE" and (o["S"], o["ps"]) in (("SELL","LONG"), ("BUY","SHORT")):
+                if o["x"] == "TRADE" and o["ps"] in ("LONG","SHORT"):
                     stamp = event.get("T",0)
                     if stamp>self.position_time.get(o["ps"],0) and o.get("l"):
-                        self.unreflected_closes[(order_id,o.get("t",o["z"]))] = (o["ps"],stamp,Decimal(o["l"]))
+                        opening = (o["S"],o["ps"]) in (("BUY","LONG"),("SELL","SHORT"))
+                        size = Decimal(o["l"])
+                        self.pending_fills[(order_id,o.get("t",o["z"]))] = (o["ps"],stamp,size if opening else -size,Decimal(o.get("L") or "0"))
+
+    def projected_legs(self):
+        legs = {leg:self.legs.get(leg,("0","0")) for leg in self.known_legs}
+        for leg,_,delta,price in self.pending_fills.values():
+            if leg not in legs:
+                continue
+            amount,entry = map(Decimal,legs[leg])
+            size = max(Decimal(0),abs(amount)+delta)
+            if delta>0:
+                entry = (abs(amount)*entry+delta*price)/size
+            legs[leg] = (str(size if leg=="LONG" else -size),str(entry if size else 0))
+        return legs
 
     def position_sizes(self):
         with self.lock:
-            return {leg:self.legs.get(leg, ("0",))[0] for leg in self.known_legs if self.connected}
+            return {leg:value[0] for leg,value in self.projected_legs().items()} if self.connected else {}
 
     def snapshot(self):
         with self.lock:
             if not self.connected or not self.synced or time.monotonic() - self.synced > 75:
                 return None
-            legs = self.legs.copy()
-            for leg,_,size in self.unreflected_closes.values():
-                if leg in legs:
-                    held,price = legs[leg]
-                    remainder = max(Decimal(0),abs(Decimal(held))-size)
-                    legs[leg] = (str(remainder if leg=="LONG" else -remainder),price)
-            return legs, list(self.orders.values()), self.latest_seen
+            return self.projected_legs(),list(self.orders.values()),self.latest_seen
