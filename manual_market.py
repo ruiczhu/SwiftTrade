@@ -1,6 +1,7 @@
 """Public live prices shared by the manual panel and its order checks."""
 from collections import deque
 import json
+import error_log
 import threading
 from decimal import Decimal
 
@@ -87,6 +88,7 @@ class Market:
                             self.put("mark", event["E"], event["p"], "WS")
             except Exception as exc:
                 with self.lock:
+                    error_log.record(source,exc)
                     self.issues[source] = diagnostic(exc)
                     self.flow.clear()
                     self.samples.clear()

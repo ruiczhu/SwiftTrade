@@ -179,6 +179,16 @@ select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg
 #tradeArea[data-manual-locked=true] .grid kbd{opacity:.55}
 #tradeArea[data-manual-locked=true] .grid button .stop-price:not([data-tone=confirmed],[data-tone=pending],[data-tone=danger]){color:#d1d5df}
 #manualLock[aria-pressed=true]{background:#b3a6ff;color:#171327;border-color:#d2c9ff}
+ .grid button>span{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;white-space:normal}
+.cell{display:grid;min-width:0;padding:4px 6px;border-radius:4px;background:#10132620;text-align:left}
+.cell small{font-size:10px;color:inherit}.cell b{font:650 13px/1.25 system-ui;font-variant-numeric:tabular-nums}
+.pair-panels{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.leg{border-top:3px solid var(--long,#08d9d6);padding:10px;background:var(--panel);min-width:0}
+.algo-row{margin:3px 8px;padding:4px;background:#27233b;border-left:3px solid #997bd5;font-size:12px}.leg.short-leg{border-color:#ff2f63}.leg h3{margin:0 0 4px}.leg button{min-height:28px;padding:3px 7px;font-size:12px}
+#lots{margin-top:10px}.lot{display:flex;flex-wrap:wrap;align-items:center;gap:5px;border-top:1px solid #343849;padding:6px 0;font-size:12px}
+.lot input{width:16px}.lot small,.leg p{color:var(--muted)}.leg p{font-size:12px;margin:4px 0 8px}
+#stopDialog{background:var(--panel);color:var(--text);border:1px solid #51576b;border-radius:8px}#stopDialog input{width:100px}
+@media(max-width:560px){.pair-panels{grid-template-columns:1fr}}
 </style>
 <div id="marketAlert" aria-hidden="true"></div><main>
 <header><h1><button id="symbol" aria-label="选择合约" aria-haspopup="dialog">—</button></h1><small>U 本位 · 实盘</small>
@@ -197,7 +207,7 @@ select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg
 <button type="button" data-lev="1">无杠杆</button><button type="button" data-lev="5">5×</button><button type="button" data-lev="10">10×</button><button type="button" data-lev="15">15×</button><button type="button" data-lev="20">20×</button>
 </div></div>
 <div class="size-stop"><label class="qty-row" for="qty"><span class="qty-label"><span>每单数量（<span id="unit">—</span>）</span><small id="hint">回车锁定数量</small></span><input id="qty" inputmode="decimal" autocomplete="off" placeholder="输入数量" aria-describedby="hint"></label>
-<div class="stop-row"><button id="stopEdit">自动止损</button><input id="stopValue" hidden aria-label="止损 ROE 百分比" placeholder="ROE %" inputmode="decimal"><button id="stopOff" aria-label="关闭并撤销当前合约自动止损">×</button></div><small id="stopStatus"></small></div></div>
+<div class="stop-row"><button id="stopEdit">预设止损</button><input id="stopValue" hidden aria-label="止损 ROE 百分比" placeholder="ROE %" inputmode="decimal"><button id="stopOff" aria-label="关闭新单预设止损">×</button></div><small id="stopStatus"></small></div></div>
 <div class="grid">
 <button id="q" disabled>开多<b class="trade-amount">—</b><kbd>Q</kbd><span></span></button><button class="short" id="w" disabled>开空<b class="trade-amount">—</b><kbd>W</kbd><span></span></button>
 <button id="a" disabled>平多<b class="trade-amount">—</b><kbd>A</kbd><span></span></button><button class="short" id="s" disabled>平空<b class="trade-amount">—</b><kbd>S</kbd><span></span></button>
@@ -210,11 +220,13 @@ select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg
 </section><aside aria-label="十档盘口"><div class="book-head"><span>档位</span><span>数量</span><span>价格</span></div><div class="book" id="asks"></div>
 <div class="mid"><div><small>最新成交</small><strong id="last">—</strong></div><div><small>标记价</small><b id="mark">—</b></div></div>
 <div class="book" id="bids"></div><small class="feed" id="feed"></small></aside></div>
-<section class="history"><h2>当前挂单 <small id="openSymbol"></small></h2>
+<section class="pair-panels" id="lots" aria-label="仓位明细"></section>
+<dialog id="stopDialog"><form method="dialog"><h3 id="editTitle"></h3><p id="editScope"></p><select id="stopMode" aria-label="止损输入方式"><option value="roe">ROE 百分比</option><option value="price">指定触发价</option></select><label><span id="stopUnit">ROE %</span> <input id="editRoe" inputmode="decimal" required></label><button value="apply">应用</button><button type="button" id="dismissStop">取消</button></form></dialog>
+<div class="pair-panels"><section class="history"><h2>当前挂单 <small id="openSymbol"></small></h2>
 <div class="history-scroll"><table><thead><tr><th>下单时间</th><th>方向</th><th>委托量</th><th>成交量</th><th>委托价</th><th>成交均价</th><th>状态</th><th aria-label="订单详情"></th></tr></thead><tbody id="openOrders"></tbody></table></div>
-<small id="openStatus" role="status"></small></section><section class="history"><h2>历史订单 <small id="historySymbol"></small></h2>
+<div class="algo-list" id="openAlgos"></div><small id="openStatus" role="status"></small></section><section class="history"><h2>历史订单 <small id="historySymbol"></small></h2>
 <div class="history-scroll"><table><thead><tr><th>下单时间</th><th>方向</th><th>委托量</th><th>成交量</th><th>委托价</th><th>成交均价</th><th>状态</th><th aria-label="订单详情"></th></tr></thead><tbody id="orders"></tbody></table></div>
-<small id="historyStatus" role="status"></small></section></main><footer class="statusbar"><small>v0.4.0-dev</small><span id="connection"></span><time id="walletTime">等待读取</time><span id="rateNotice" role="status"></span><span id="health" role="status"></span><span id="accountName">当前账户 无</span><button id="reload">刷新<kbd>R</kbd></button><button id="keys">密钥配置</button></footer>
+<div class="algo-list" id="closedAlgos"></div><small id="historyStatus" role="status"></small></section></div></main><footer class="statusbar"><button id="logs" title="在 Finder 中打开错误日志文件夹">日志</button><small>v0.5.1-dev</small><span id="connection"></span><time id="walletTime">等待读取</time><span id="rateNotice" role="status"></span><span id="health" role="status"></span><span id="accountName">当前账户 无</span><button id="reload">刷新<kbd>R</kbd></button><button id="keys">密钥配置</button></footer>
 <script>
 const el=id=>document.getElementById(id), qty=el('qty'), token=location.hash.slice(1)||sessionStorage.panelToken;
 if(token)sessionStorage.panelToken=token;
@@ -266,13 +278,79 @@ function showWallet(wallet){
   }
 }
 let positionSizes={},stopState={},armTimer,holdTimer;
-function styleNumbers(node,text){
-  if(node.textContent===text)return;
-  const parts=text.split(/(-?\d+(?:\.\d+)?)/g);
-  node.replaceChildren(...parts.map((part,index)=>{
-    if(index%2===0)return part;
-    const number=document.createElement('b');number.className='metric-number';number.textContent=part;return number;
-  }));
+function compactNumber(value){
+  if(value==null||value==='')return '—';
+  const n=Number(value);if(!Number.isFinite(n))return String(value);
+  if(n!==0&&Math.abs(n)<.001)return Number(n.toPrecision(3)).toString();
+  return n.toLocaleString('en-US',{useGrouping:false,maximumFractionDigits:4});
+}
+let lotsSignature='',scope=null;
+const chosenLots=new Set();
+function editLots(rows){
+  scope={ids:rows.map(r=>r.id),leg:rows[0].leg,rows,version:selection.version};
+  el('editTitle').textContent=rows.length>1?'合并止损':'设置止损';
+  el('editScope').textContent=rows.length+' 笔 · '+compactNumber(rows.reduce((n,r)=>n+Number(r.qty),0))+' '+selection.base;
+  el('stopMode').value=rows[0].stopPrice?'price':'roe';el('stopMode').onchange();
+  el('stopDialog').showModal();el('editRoe').focus();el('editRoe').select();
+}
+el('stopMode').onchange=()=>{
+  const price=el('stopMode').value==='price';
+  el('stopUnit').textContent=price?(scope.leg==='LONG'?'触发价 < 标记价':'触发价 > 标记价'):'ROE %';
+  el('editRoe').value=price?scope.rows[0].stopPrice||'':scope.rows[0].roe||stopState.roe||'';
+};
+el('logs').onclick=async()=>{try{await api('logs',{})}catch(e){el('result').textContent=e.message}};
+el('dismissStop').onclick=()=>el('stopDialog').close();
+el('stopDialog').querySelector('form').onsubmit=e=>{
+  e.preventDefault();const value=el('editRoe').value.trim();
+  const mode=el('stopMode').value;
+  if(mode==='price'){
+    const mark=Number(el('mark').textContent.replaceAll(',','')),price=Number(value);
+    if(!(mark>0&&price>0&&(scope.leg==='LONG'?price<mark:price>mark))){
+      el('editScope').textContent=(scope.leg==='LONG'?'多仓触发价须低于':'空仓触发价须高于')+'当前标记价 '+el('mark').textContent;return;
+    }
+  }else if(!(Number(value)>0&&Number(value)<=100)){el('editScope').textContent='请输入 0 至 100 之间的 ROE 百分比';return}
+  el('stopDialog').close();if(scope.version===selection.version)saveStop(value,scope.ids,mode);
+};
+function renderLots(unavailable){
+  const rows=stopState.lots||[],orders=Object.values(stopState.orders||{});
+  const signature=JSON.stringify([selection.version,rows,orders,stopState.history,stopState.rejected,stopState.ready,unavailable,tradingReady,liveCloses]);
+  if(signature===lotsSignature)return;lotsSignature=signature;
+  const sections=['LONG','SHORT'].map((leg,i)=>{
+    const block=document.createElement('section'),title=document.createElement('h3'),summary=document.createElement('p');
+    block.className='leg'+(i?' short-leg':'');title.textContent=i?'空仓':'多仓';
+    const list=rows.filter(r=>r.leg===leg),k=i?'s':'a',d=liveCloses?.[k]||detail?.[k];
+    summary.textContent='持仓 '+compactNumber(d?.held)+' · 可平 '+compactNumber(d?.maximum)+' · 均价 '+compactNumber(d?.cost);
+    const disabled=unavailable||!stopState.ready;
+    const merge=actionButton('合并止损',()=>editLots(list.filter(r=>chosenLots.has(r.id))));
+    const check=()=>{merge.disabled=disabled||list.filter(r=>chosenLots.has(r.id)).length<2};
+    check();
+    block.append(title,summary,actionButton(i?'全平空仓':'全平多仓',()=>act(k,{qty:d.maximum}),unavailable||!tradingReady||!(Number(d?.maximum)>0)),actionButton('市价平可用量',()=>act(k,{qty:d.maximum,market:true}),unavailable||!tradingReady||!(Number(d?.maximum)>0)),merge);
+    for(const r of list){
+      const line=document.createElement('div'),label=document.createElement('label'),cb=document.createElement('input'),status=document.createElement('small');
+      cb.type='checkbox';cb.checked=chosenLots.has(r.id);cb.onchange=()=>{if(cb.checked)chosenLots.add(r.id);else chosenLots.delete(r.id);check()};
+      label.append(cb,(r.id.startsWith('baseline-')?'未归属':'#'+r.id)+' · '+clean(r.qty)+' @ '+compactNumber(r.entry));
+      const order=orders.find(o=>o.group===r.group);
+      const members=list.filter(other=>other.group===r.group);
+      status.textContent=(members.length>1?'合并 '+members.length+' 笔 · ':'')+((r.roe||r.stopPrice)?(r.stopPrice?'指定 '+clean(r.stopPrice):r.roe+'%')+' · '+(order?.algoId&&stopState.ready?compactNumber(order.price):stopState.rejected?.includes(r.group)?'未保护 · 被拒':'待确认'):'无止损');
+      line.className='lot';
+      line.append(label,status,actionButton('平此笔',()=>act(k,{lot:r.id,qty:r.qty}),disabled||!tradingReady),
+        actionButton('市价平此笔',()=>act(k,{lot:r.id,qty:r.qty,market:true}),disabled||!tradingReady),
+        actionButton(members.length>1?'修改组合':'设止损',()=>editLots(members),disabled));
+      if(r.roe||r.stopPrice)line.append(actionButton('撤止损',()=>saveStop('',[r.id]),disabled));
+      block.append(line);
+    }
+    return block;
+  });
+  el('lots').replaceChildren(...sections);
+  el('openStatus').hidden=orders.length>0&&el('openStatus').textContent==='暂无挂单';
+  for(const [id,items] of [['openAlgos',orders],['closedAlgos',stopState.history||[]]]){
+    el(id).replaceChildren(...items.map(o=>{
+      const row=document.createElement('p');row.className='algo-row';
+      const labels={NEW:'等待触发',CANCELED:'已撤',FINISHED:'条件单结束',EXPIRED:'已过期',REJECTED:'已拒绝',NOT_FOUND:'未查到委托',TRIGGERED:'已触发'};
+      row.textContent=(o.leg==='LONG'?'平多':'平空')+'止损 · '+compactNumber(o.qty)+' @ '+compactNumber(o.price)+' · '+(labels[o.status]||'待核对');
+      return row;
+    }));
+  }
 }
 function render(){
   if(walletAt){
@@ -290,46 +368,31 @@ function render(){
   el('flatten').disabled=unavailable||!tradingReady;
   if(el('flatten').disabled&&(armTimer||holdTimer))disarm();
   el('stopEdit').disabled=unavailable;
-  el('stopEdit').textContent=stopState.roe?'止损 ROE '+stopState.roe+'%':'自动止损';
+  el('stopEdit').textContent=stopState.roe?'预设 '+stopState.roe+'%':'预设止损';
   el('stopEdit').setAttribute('aria-pressed',String(Boolean(stopState.roe)));
   el('stopOff').disabled=unavailable||!(stopState.roe||stopState.status);
-  const sizeFor=(key,leg)=>positionSizes[leg]??liveCloses?.[key]?.held??detail?.[key]?.held;
-  const flat=['LONG','SHORT'].every((leg,i)=>Number(sizeFor(i?'s':'a',leg))===0);
-  let summary=stopState.status||'';
-  if(flat&&summary){
-    summary=summary.startsWith('保护待确认 · ')?summary.replace('保护待确认','止损委托清理待核对'):'';
-  }
-  el('stopStatus').textContent=summary;
+  el('stopStatus').textContent=activeProfile?stopState.status||'':'';
+  renderLots(unavailable);
   el('tradeContext').textContent=(activeProfile||'未启用账户')+'  /  '+(selection.symbol||'—');
   const fresh=Date.now()-stateAt<75000 && Date.now()-bookAt<5000;
   for(const k of 'qwas'){
     const opening='qw'.includes(k);
     const live=!opening&&Date.now()-bookAt<5000&&liveCloses?.[k];
     const d=live||fresh&&detail?.[k];
-    const after=live?(locked&&Number(d.maximum)>0?(Math.min(Number(locked),Number(d.maximum))===Number(d.held)?'已清仓':d.cost):null):d?.after;
     const amount=fresh&&locked?detail?.[k]?.executable:null;
-    el(k).querySelector('.trade-amount').textContent=amount!=null?clean(amount):'—';
+    el(k).querySelector('.trade-amount').textContent=compactNumber(amount);el(k).querySelector('.trade-amount').title=amount??'';
     el(k).disabled=guarded||busy||!tradingReady||(opening&&!currentLev)||searching()||!d||!(Number(amount)>0);
-    const metrics=opening?'可开 '+(d?clean(d.maximum):'—')+' '+selection.base+'\n预计成本 '+(d?.after?clean(d.after):'—')+'\n预计强平 '+(d?.liq||'—'):
-      (k==='a'?'多仓 ':'空仓 ')+(d?clean(d.held):'—')+' '+selection.base+'\n可平 '+(d?clean(d.maximum):'—')+'\n成本价 '+(d?.cost?clean(d.cost):'—')+(after?' · 减仓后 '+clean(after):'')+'\n持仓强平 '+(fresh&&detail?.[k]?.currentLiq?clean(detail[k].currentLiq):'—');
-    styleNumbers(el(k).querySelector('span'),metrics);
-  }
-  for(const [key,leg] of [['a','LONG'],['s','SHORT']]){
-    let ref=el(key).querySelector('.stop-price');
-    if(!ref){ref=document.createElement('small');ref.className='stop-price';el(key).append(ref)}
-    const size=sizeFor(key,leg);
-    const price=stopState.prices?.[leg], last=stopState.last?.[leg];
-    const lastText=last?' · 上次 '+clean(last.price)+' '+new Date(last.at*1000).toLocaleTimeString():'';
-    let text='',tone='';
-    if(size==null||Math.abs(Number(size))>0){
-      if(stopState.offline){text='? 保护待核对'+lastText;tone='pending'}
-      else if(stopState.stages?.[leg]==='missing'){text='! '+(key==='a'?'多仓':'空仓')+'暂无止损';tone='danger'}
-      else if(price){text='✓ 止损已挂  '+clean(price);tone='confirmed'}
-      else if(stopState.status==='更新中'){text='◌ 止损更新中';tone='pending'}
-      else if(stopState.roe||stopState.status){text='? 保护待核对'+lastText;tone='pending'}
-      else if(size!=null){text='止损已关闭'}
+    const cells=opening?[['可开',d?.maximum],['当前持仓',d?.held],['预计成本',d?.after],['预计强平',d?.liq]]:
+      [['持仓',d?.held],['可平',d?.maximum],['成本价',d?.cost],['持仓强平',detail?.[k]?.currentLiq]];
+    const box=el(k).querySelector('span'),signature=JSON.stringify(cells);
+    if(box.dataset.signature!==signature){
+      box.dataset.signature=signature;
+      box.replaceChildren(...cells.map(([label,value])=>{
+        const cell=document.createElement('div'),name=document.createElement('small'),num=document.createElement('b');
+        cell.className='cell';name.textContent=label;num.textContent=compactNumber(value);num.title=value??'';
+        cell.append(name,num);return cell;
+      }));
     }
-    styleNumbers(ref,text);ref.dataset.tone=tone;
   }
   el('symbol').disabled=busy;search.disabled=busy;el('cancel').disabled=guarded||busy||!tradingReady||searching()||!selection.symbol;match.disabled=busy;for(const button of levButtons){
     button.disabled=guarded||busy||!activeProfile||searching()||!selection.symbol||(maxLev>0&&Number(button.dataset.lev)>maxLev);
@@ -403,7 +466,7 @@ function bookView(b){
   el('feed').textContent=b.source==='WS'?'实时盘口':b.source==='REST'?'REST 备用盘口':'等待盘口';
 }
 const receipts=new Map(),expandedOrders=new Set();
-const priceModes={QUEUE:'同向 1',QUEUE_5:'同向 5',OPPONENT:'对手 1',OPPONENT_5:'对手 5',NONE:'指定价格'};
+const priceModes={MARKET:'市价',QUEUE:'同向 1',QUEUE_5:'同向 5',OPPONENT:'对手 1',OPPONENT_5:'对手 5',NONE:'指定价格'};
 el('timingToggle').onclick=()=>{
   const panel=el('timingPanel');panel.hidden=!panel.hidden;
   el('timingToggle').setAttribute('aria-expanded',String(!panel.hidden));
@@ -420,7 +483,7 @@ function orderDetails(row){
     '挂价方式　'+(priceModes[row.priceMatch]||row.priceMatch||'—'),
     '成交 / 委托量　'+clean(row.filled)+' / '+clean(row.quantity)+' '+selection.base,
     '委托价　'+price(row.price)+'　成交均价　'+price(row.average),
-    '本地处理至发单　'+duration(t.prep),'交易 WS 发出至回执　'+duration(t.rpc),
+    '本地处理至首次发单　'+duration(t.prep),...(t.retry?['首次发出至校时重发　'+duration(t.retry)]:[]),'交易 WS 发出至回执　'+duration(t.rpc),
     '点击至面板收到回执　'+duration(receipts.get(row.id)?.ms),
     '交易所受理至首笔成交　'+duration(t.firstFill-t.created),
     '交易所受理至全部成交　'+duration(t.filledAt-t.created)
@@ -503,23 +566,23 @@ function press(button){
   const motion=!window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   button.animate([{transform:motion?'translateY(2px)':'none',filter:'brightness(.78)'},{transform:'none',filter:'brightness(1)'}],{duration:190});
 }
-async function act(k){
-  if(busy||el(k).disabled)return;
+async function act(k,extra=null){
+  if(busy||manualLocked!==false||lockPending||!tradingReady||(!extra&&el(k).disabled))return;
   const started=performance.now();
   press(el(k));
-  busy=true;revision++;render();el('result').textContent='正在提交…';
-  try{const r=await api('trade',{key:k,qty:locked,mode:match.value});
+  busy=true;revision++;el('result').textContent='正在提交…';
+  try{const r=await api('trade',{key:k,qty:locked,mode:match.value,...extra});
     if(r.orderId){
       receipts.set(r.orderId,{ms:Math.round(performance.now()-started)});
       if(receipts.size>200)receipts.delete(receipts.keys().next().value);
     }
     el('result').textContent=(r.orderId||k==='cancel')?'':r.message}
   catch(e){el('result').textContent=e.message}
-  finally{busy=false;liveCloses=null;stateAt=0;revision++;render();refresh();updateHistory()}
+  finally{busy=false;revision++;render();if(!tradingReady||el('result').textContent.includes('待核对'))refresh();updateHistory()}
 }
 for(const k of ['q','w','a','s','cancel'])el(k).onclick=()=>act(k);
 document.addEventListener('keydown',e=>{
-  if(el('picker').open||el('keyDialog').open||e.target.matches?.('input,select')||e.isComposing||e.altKey||e.metaKey||e.ctrlKey||e.shiftKey)return;
+  if(el('stopDialog').open||el('picker').open||el('keyDialog').open||e.target.matches?.('input,select')||e.isComposing||e.altKey||e.metaKey||e.ctrlKey||e.shiftKey)return;
   if(e.key==='Enter'&&!busy&&(e.target===document.body||e.target.closest?.('.grid,.trade-tools'))){
     e.preventDefault();if(!e.repeat)qty.focus();return;
   }
@@ -573,7 +636,7 @@ function installSelection(current){
   receipts.clear();expandedOrders.clear();showLastOrder(null);el('result').textContent='';
   for(const [node,timer] of sweepTimers){clearTimeout(timer);node.classList.remove('sweep')}
   sweepTimers.clear();
-  disarm();positionSizes={};stopState={};endStopEdit();
+  chosenLots.clear();if(el("stopDialog").open)el("stopDialog").close();disarm();positionSizes={};stopState={};endStopEdit();
   channelIssues={};requestIssues={};renderIssues();
   ordersRevision=null;clearTimeout(orderRefreshTimer);orderRefreshTimer=null;
   liveCloses=null;tradingReady=false;
@@ -699,10 +762,10 @@ function refreshCatalog(){if(!document.hidden)loadSymbols().catch(e=>{el('health
 const stopInput=el('stopValue'),exitButton=el('flatten');
 function endStopEdit(){stopInput.hidden=true;el('stopEdit').hidden=false}
 el('stopEdit').onclick=()=>{stopInput.value=stopState.roe||'';el('stopEdit').hidden=true;stopInput.hidden=false;stopInput.focus();stopInput.select()};
-async function saveStop(value){
+async function saveStop(value,ids=null,stopMode="roe"){
   if(busy||manualLocked!==false||lockPending)return;
   busy=true;endStopEdit();stopState={...stopState,status:'更新中'};render();
-  try{stopState=await api('stop',{value})}catch(e){el('result').textContent=e.message}
+  try{stopState=await api('stop',{value,ids,stopMode})}catch(e){el('result').textContent=e.message}
   finally{busy=false;render()}
 }
 stopInput.onblur=endStopEdit;
@@ -745,8 +808,8 @@ const helpText={
   cancel:'空格 · 撤销本工具在当前合约的最近一笔普通挂单。部分成交时只撤余量。',
   flatten:'长按 550 毫秒，或在 800 毫秒内按两次 Shift+X。撤销当前合约的普通挂单和可开仓条件单，再以市价平掉多空仓位。',
   manualLock:'L · 切换手动交易锁。开启后拦截开平仓、撤单、全平、杠杆与止损设置操作。',
-  stopEdit:'输入按初始保证金计算的止损 ROE。回车应用，Esc 放弃。再次点击可修改，币安确认的止损价显示在对应平仓键上。',
-  stopOff:'关闭当前合约的自动止损，并撤销 SwiftTrade 为多仓和空仓设置的保护单。',
+  stopEdit:'新开仓订单首次成交后按此 ROE 单独挂止损。回车保存，已有仓位在下方管理。',
+  stopOff:'关闭新开仓订单的止损预设。已有止损可在仓位明细中管理。',
   reload:'R · 立即刷新账户、合约目录和订单快照，并重新核对当前合约的自动止损。',
   keys:'管理这台电脑上保存的 API 密钥，并选择交易使用的账户。',
   closeKeys:'关闭密钥配置窗口。',addProfile:'展开新配置表单，填写名称、API Key 和 API Secret。',

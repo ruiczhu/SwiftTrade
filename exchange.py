@@ -16,6 +16,8 @@ from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_ope
 
 
 
+import error_log
+
 BASE = "https://fapi.binance.com"
 
 
@@ -208,6 +210,8 @@ class Binance:
         return send()
 
     def report(self, source, exc=None):
+        if exc is not None:
+            error_log.record(source,exc)
         with self.issue_lock:
             if exc is None:
                 self.issues.pop(source, None)

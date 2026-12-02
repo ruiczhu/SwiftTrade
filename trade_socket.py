@@ -1,10 +1,12 @@
 """Preconnected Binance order RPC and private account event stream."""
 import hmac
 import json
+import error_log
 import threading
 import time
 from urllib.parse import quote
 from uuid import uuid4
+from decimal import Decimal
 
 from websockets.protocol import State
 
@@ -46,6 +48,7 @@ class TradeSocket:
                         self.ws = ws
                         delay = 2
                 except Exception as exc:
+                    error_log.record("交易/账户 WebSocket 连接",exc)
                     self.issue = diagnostic(exc)
                     self.stopped.wait(delay)
                     delay = min(60, delay * 2)
@@ -56,9 +59,13 @@ class TradeSocket:
             READ_BACKOFF.check()
         if method.startswith("userDataStream."):
             return self._send(method, fields)
-        return self.api.signed_request(lambda: self._send(method, fields))
+        attempts = []
+        result = self.api.signed_request(lambda: self._send(method, fields, attempts))
+        if method=="order.place":
+            result["_firstSent"] = attempts[0]
+        return result
 
-    def _send(self, method, fields):
+    def _send(self, method, fields, attempts=None):
         with self.lock:
             if not self.ready:
                 raise ValueError("交易 WebSocket 正在连接，本次操作未发送")
@@ -71,6 +78,8 @@ class TradeSocket:
             try:
                 READ_BACKOFF.count(method)
                 sent = time.monotonic_ns()
+                if attempts is not None:
+                    attempts.append(sent)
                 self.ws.send(json.dumps(dict(id=rid, method=method, params=params)))
                 reply = json.loads(self.ws.recv(timeout=5))
                 received = time.monotonic_ns()
@@ -92,10 +101,12 @@ class TradeSocket:
                 return result
             except ExchangeError as exc:
                 READ_BACKOFF.observe(exc)
+                error_log.record(method,exc)
                 self.rpc_issue = diagnostic(exc)
                 raise
             except Exception as exc:
                 self.issue = diagnostic(exc)
+                error_log.record(method,exc)
                 ws, self.ws = self.ws, None
                 try:
                     ws.close()
@@ -164,10 +175,15 @@ class LivePositions:
         self.known_legs = set()
         self.orders = {}
         self.latest_seen = 0
+        self.seen = {}
+        self.position_time = {}
+        self.unreflected_closes = {}
 
     def connection(self, connected):
         with self.lock:
             self.known_legs.clear()
+            self.position_time.clear()
+            self.unreflected_closes.clear()
             self.connected = connected
             self.version += 1
             self.synced = 0
@@ -185,7 +201,16 @@ class LivePositions:
             self.legs = {p["positionSide"]: (p["positionAmt"], p["entryPrice"]) for p in positions}
             self.known_legs = {"LONG","SHORT"}
             self.orders = {int(o["orderId"]): o for o in orders}
+            self.unreflected_closes.clear()
             self.synced = time.monotonic()
+
+    def accepted(self, order_id, client, leg, side, qty):
+        with self.lock:
+            if order_id in self.seen:
+                return
+            self.version += 1
+            self.orders[order_id] = dict(orderId=order_id,clientOrderId=client,positionSide=leg,
+                                         side=side,origQty=str(qty),executedQty="0")
 
     def event(self, event):
         with self.lock:
@@ -193,7 +218,12 @@ class LivePositions:
                 for p in event["a"].get("P", []):
                     if p["s"] == self.symbol:
                         self.version += 1
-                        self.known_legs.add(p["ps"])
+                        leg = p["ps"]
+                        stamp = event.get("T",0)
+                        self.position_time[leg] = stamp
+                        self.unreflected_closes = {key:v for key,v in self.unreflected_closes.items()
+                                                    if v[0]!=leg or v[1]>stamp}
+                        self.known_legs.add(leg)
                         self.legs[p["ps"]] = (p["pa"], p["ep"])
             elif event["e"] == "ORDER_TRADE_UPDATE":
                 o = event["o"]
@@ -201,6 +231,9 @@ class LivePositions:
                     return
                 self.version += 1
                 order_id = int(o["i"])
+                self.seen[order_id] = True
+                if len(self.seen)>1024:
+                    self.seen.pop(next(iter(self.seen)))
                 self.latest_seen = max(self.latest_seen, order_id)
                 if o["X"] in ("NEW", "PARTIALLY_FILLED"):
                     self.orders[order_id] = dict(orderId=order_id, clientOrderId=o["c"],
@@ -209,7 +242,9 @@ class LivePositions:
                     self.orders.pop(order_id, None)
                 # Position and order events can arrive separately on a partial/full close.
                 if o["x"] == "TRADE" and (o["S"], o["ps"]) in (("SELL","LONG"), ("BUY","SHORT")):
-                    self.synced = 0
+                    stamp = event.get("T",0)
+                    if stamp>self.position_time.get(o["ps"],0) and o.get("l"):
+                        self.unreflected_closes[(order_id,o.get("t",o["z"]))] = (o["ps"],stamp,Decimal(o["l"]))
 
     def position_sizes(self):
         with self.lock:
@@ -219,4 +254,10 @@ class LivePositions:
         with self.lock:
             if not self.connected or not self.synced or time.monotonic() - self.synced > 75:
                 return None
-            return self.legs.copy(), list(self.orders.values()), self.latest_seen
+            legs = self.legs.copy()
+            for leg,_,size in self.unreflected_closes.values():
+                if leg in legs:
+                    held,price = legs[leg]
+                    remainder = max(Decimal(0),abs(Decimal(held))-size)
+                    legs[leg] = (str(remainder if leg=="LONG" else -remainder),price)
+            return legs, list(self.orders.values()), self.latest_seen
