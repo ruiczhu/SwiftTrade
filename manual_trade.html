@@ -189,6 +189,7 @@ select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg
 .lot input{width:16px}.lot small,.leg p{color:var(--muted)}.leg p{font-size:12px;margin:4px 0 8px}
 
 @media(max-width:560px){.pair-panels{grid-template-columns:1fr}}
+.history{min-width:0}.history table{table-layout:fixed;font-size:11px}.history :is(th,td){padding:4px 2px;white-space:normal;overflow-wrap:anywhere}.history th:first-child{width:18%}.history th:last-child{width:32px}.history .row-details{width:22px;height:22px}.history th:nth-child(3){width:24%}.history .detail-row td{white-space:pre-line}
 </style>
 <div id="marketAlert" aria-hidden="true"></div><main>
 <header><h1><button id="symbol" aria-label="选择合约" aria-haspopup="dialog">—</button></h1><small>U 本位 · 实盘</small>
@@ -222,10 +223,10 @@ select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg
 <div class="book" id="bids"></div><small class="feed" id="feed"></small></aside></div>
 
 <div class="pair-panels"><section class="history"><h2>当前挂单 <small id="openSymbol"></small></h2>
-<div class="history-scroll"><table><thead><tr><th>下单时间</th><th>方向</th><th>委托量</th><th>成交量</th><th>委托价</th><th>成交均价</th><th>状态</th><th aria-label="订单详情"></th></tr></thead><tbody id="openOrders"></tbody></table></div>
+<div class="history-scroll"><table><thead><tr><th>时间</th><th>方向</th><th>成交/委托</th><th>价格</th><th>状态</th><th aria-label="订单详情"></th></tr></thead><tbody id="openOrders"></tbody></table></div>
 <small id="openStatus" role="status"></small></section><section class="history"><h2>历史订单 <small id="historySymbol"></small></h2>
-<div class="history-scroll"><table><thead><tr><th>下单时间</th><th>方向</th><th>委托量</th><th>成交量</th><th>委托价</th><th>成交均价</th><th>状态</th><th aria-label="订单详情"></th></tr></thead><tbody id="orders"></tbody></table></div>
-<small id="historyStatus" role="status"></small></section></div><details><summary>仓位明细</summary><section class="pair-panels" id="lots"></section></details></main><footer class="statusbar"><button id="logs" title="在 Finder 中打开错误日志文件夹">日志</button><small>v0.6.0-dev</small><span id="connection"></span><time id="walletTime">等待读取</time><span id="rateNotice" role="status"></span><span id="health" role="status"></span><span id="accountName">当前账户 无</span><button id="reload">刷新<kbd>R</kbd></button><button id="keys">密钥配置</button></footer>
+<div class="history-scroll"><table><thead><tr><th>时间</th><th>方向</th><th>成交/委托</th><th>价格</th><th>状态</th><th aria-label="订单详情"></th></tr></thead><tbody id="orders"></tbody></table></div>
+<small id="historyStatus" role="status"></small></section></div></main><footer class="statusbar"><button id="logs" title="在 Finder 中打开错误日志文件夹">日志</button><small>v0.6.1-dev</small><span id="connection"></span><time id="walletTime">等待读取</time><span id="rateNotice" role="status"></span><span id="health" role="status"></span><span id="accountName">当前账户 无</span><button id="reload">刷新<kbd>R</kbd></button><button id="keys">密钥配置</button></footer>
 <script>
 const el=id=>document.getElementById(id), qty=el('qty'), token=location.hash.slice(1)||sessionStorage.panelToken;
 if(token)sessionStorage.panelToken=token;
@@ -276,38 +277,15 @@ function showWallet(wallet){
     el(key).textContent=Number(wallet[key]).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:4})+' '+wallet.unit;
   }
 }
-let positionSizes={},ledger={},armTimer,holdTimer;
+let positionSizes={},armTimer,holdTimer;
 function compactNumber(value){
   if(value==null||value==='')return '—';
   const n=Number(value);if(!Number.isFinite(n))return String(value);
   if(n!==0&&Math.abs(n)<.001)return Number(n.toPrecision(3)).toString();
   return n.toLocaleString('en-US',{useGrouping:false,maximumFractionDigits:4});
 }
-let lotsSignature='';
+
 el('logs').onclick=async()=>{try{await api('logs',{})}catch(e){el('result').textContent=e.message}};
-function renderLots(unavailable){
-  const rows=ledger.lots||[];
-  const signature=JSON.stringify([selection.version,rows,ledger.ready,unavailable,tradingReady,liveCloses]);
-  if(signature===lotsSignature)return;lotsSignature=signature;
-  const sections=['LONG','SHORT'].map((leg,i)=>{
-    const block=document.createElement('section'),title=document.createElement('h3'),summary=document.createElement('p');
-    block.className='leg'+(i?' short-leg':'');title.textContent=i?'空仓':'多仓';
-    const list=rows.filter(r=>r.leg===leg),k=i?'s':'a',d=liveCloses?.[k]||detail?.[k];
-    summary.textContent='持仓 '+compactNumber(d?.held)+' · 可平 '+compactNumber(d?.maximum)+' · 均价 '+compactNumber(d?.cost);
-    const disabled=unavailable||!ledger.ready;
-    block.append(title,summary,actionButton(i?'全平空仓':'全平多仓',()=>act(k,{qty:d.maximum}),unavailable||!tradingReady||!(Number(d?.maximum)>0)),actionButton('市价平可用量',()=>act(k,{qty:d.maximum,market:true}),unavailable||!tradingReady||!(Number(d?.maximum)>0)));
-    for(const r of list){
-      const line=document.createElement('div'),label=document.createElement('label');
-      label.textContent=(r.id.startsWith('baseline-')?'未归属':'#'+r.id)+' · '+clean(r.qty)+' @ '+compactNumber(r.entry);
-      line.className='lot';
-      line.append(label,actionButton('平此笔',()=>act(k,{lot:r.id,qty:r.qty}),disabled||!tradingReady),
-        actionButton('市价平此笔',()=>act(k,{lot:r.id,qty:r.qty,market:true}),disabled||!tradingReady));
-      block.append(line);
-    }
-    return block;
-  });
-  el('lots').replaceChildren(...sections);
-}
 function render(){
   if(walletAt){
     const stale=Date.now()-walletAt>75000;
@@ -323,14 +301,14 @@ function render(){
   const unavailable=guarded||busy||!activeProfile||!selection.symbol;
   el('flatten').disabled=unavailable||!tradingReady;
   if(el('flatten').disabled&&(armTimer||holdTimer))disarm();
-  renderLots(unavailable);
+
   el('tradeContext').textContent=(activeProfile||'未启用账户')+'  /  '+(selection.symbol||'—');
   const fresh=Date.now()-stateAt<75000 && Date.now()-bookAt<5000;
   for(const k of 'qwas'){
     const opening='qw'.includes(k);
     const live=!opening&&liveCloses?.[k];
-    const d=live||fresh&&detail?.[k];
-    const amount=fresh&&locked?detail?.[k]?.executable:null;
+    const d=live||(fresh?detail?.[k]:null);
+    const amount=locked?(live?.executable??(fresh?detail?.[k]?.executable:null)):null;
     el(k).querySelector('.trade-amount').textContent=compactNumber(amount);el(k).querySelector('.trade-amount').title=amount??'';
     el(k).disabled=guarded||busy||!tradingReady||(opening&&!currentLev)||searching()||!d||!(Number(amount)>0);
     const size=positionSizes['qa'.includes(k)?'LONG':'SHORT'];
@@ -470,7 +448,7 @@ async function books(){
   try{const b=await api('book',{qty:locked,mode:match.value});if(version===selection.version){if(ordersRevision!==b.ordersRevision&&!orderRefreshTimer){
       orderRefreshTimer=setTimeout(()=>{orderRefreshTimer=null;updateHistory()},0);
     }
-    positionSizes=b.positionSizes||{};ledger=b.ledger||{};channelIssues=b.issues||{};renderIssues();
+    positionSizes=b.positionSizes||{};channelIssues=b.issues||{};renderIssues();
     if(b.usage){
       const u=b.usage;
       el('connection').title='最近 REST 回包的 IP 用量（1 分钟）：'+(u.weight??'—')+
@@ -478,10 +456,10 @@ async function books(){
         '\n本进程累计请求：'+Object.entries(u.counts).map(([k,v])=>k+' × '+v).join('，');
     }
     showLastOrder(b.lastOrder,b.orderUncertain);
-    ordersRevision=b.ordersRevision;liveCloses=b.closes;tradingReady=b.tradingReady;if(!lockPending&&lockRevision===lockRev)manualLocked=b.locked;
+    ordersRevision=b.ordersRevision;liveCloses=rev===revision?b.closes:null;tradingReady=b.tradingReady;if(!lockPending&&lockRevision===lockRev)manualLocked=b.locked;
     if(rev===revision){detail=b.preview||null;stateAt=detail?Date.now():0}
     el('connection').textContent=(activeProfile?(tradingReady?'交易 WS 已连接':'交易 WS 连接中'):'未启用账户')+' · WS Ping '+(b.pingMs==null?'—':b.pingMs+' ms')+(activeProfile?' · '+(b.privateReady?'账户推送已连接':'账户快照'):'');bookAt=b.bids?Date.now()-b.age:0;showWallet(b.wallet);bookView(b)}}
-  catch(e){if(version===selection.version){if(!lockPending&&lockRevision===lockRev)manualLocked=null;bookAt=0;liveCloses=null;tradingReady=false;ledger={...ledger,ready:false};el('connection').textContent='本地连接中断';bookView({})}}
+  catch(e){if(version===selection.version){if(!lockPending&&lockRevision===lockRev)manualLocked=null;bookAt=0;liveCloses=null;tradingReady=false;el('connection').textContent='本地连接中断';bookView({})}}
   render();setTimeout(books,100);
 }
 const match=el('match'), levButtons=document.querySelectorAll('[data-lev]');
@@ -556,9 +534,9 @@ function renderOrders(rows,active){
         if(side)tr.classList.add(side);
         if(row.direction.startsWith('平'))tr.classList.add('closing-order');
       }
-      const cells=[new Date(row.time).toLocaleString('zh-CN',{hour12:false}),row.direction,
-        clean(row.quantity),clean(row.filled),Number(row.price)>0?clean(row.price):'—',
-        Number(row.average)>0?clean(row.average):'—',statuses[row.status]||row.status];
+      const price=active||!(Number(row.average)>0)?row.price:row.average;
+      const cells=[new Date(row.time).toLocaleTimeString('zh-CN',{hour12:false}),row.direction,
+        compactNumber(row.filled)+'/'+compactNumber(row.quantity),Number(price)>0?compactNumber(price):'—',statuses[row.status]||row.status];
       for(const value of cells){const td=document.createElement('td');td.textContent=value;tr.append(td)}
       const cell=document.createElement('td'),toggle=document.createElement('button');
       toggle.type='button';toggle.textContent='ⓘ';toggle.setAttribute('aria-label','查看订单 '+row.id+' 详情');toggle.className='row-details';cell.append(toggle);tr.append(cell);
@@ -589,7 +567,7 @@ function installSelection(current){
   receipts.clear();expandedOrders.clear();showLastOrder(null);el('result').textContent='';
   for(const [node,timer] of sweepTimers){clearTimeout(timer);node.classList.remove('sweep')}
   sweepTimers.clear();
-  disarm();positionSizes={};ledger={};
+  disarm();positionSizes={};
   channelIssues={};requestIssues={};renderIssues();
   ordersRevision=null;clearTimeout(orderRefreshTimer);orderRefreshTimer=null;
   liveCloses=null;tradingReady=false;

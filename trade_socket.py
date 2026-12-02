@@ -268,6 +268,6 @@ class LivePositions:
 
     def snapshot(self):
         with self.lock:
-            if not self.connected or not self.synced or time.monotonic() - self.synced > 75:
+            if not self.connected or not self.synced:
                 return None
             return self.projected_legs(),list(self.orders.values()),self.latest_seen

@@ -14,7 +14,6 @@ from uuid import uuid4
 import error_log
 from exchange import READ_BACKOFF, Binance, ExchangeError, diagnostic
 from manual_market import Market
-from lot_ledger import LotLedger, lot_token
 from profiles import Profiles, STORE
 from trade_socket import TradeSocket, UserStream, LivePositions
 
@@ -313,10 +312,10 @@ class Panel:
         state, changed = self.streamed_state(state)
         return self.preview(state, book, value, mode, changed)["details"]
 
-    def close_details(self):
+    def close_details(self, value=None):
         snapshot = self.live.snapshot()
         state = self.state
-        if snapshot is None or not state or time.monotonic() - self.updated > 75:
+        if snapshot is None or not state:
             return None
         legs, orders, _ = snapshot
         details = {}
@@ -328,6 +327,10 @@ class Panel:
             maximum = max(D(0),min(state["maximum"],held-pending))
             details[key] = dict(held=str(held), maximum=str(maximum),
                                 cost=legs[leg][1] if held else None)
+            if value:
+                qty = amount(value)
+                candidate = min(qty,maximum)
+                details[key]["executable"] = str(candidate if qty % state["step"] == 0 and candidate >= state["minimum"] else 0)
         return details
 
     def flatten(self):
@@ -375,7 +378,7 @@ class Panel:
                 self.live.invalidate()
                 self.last_action = time.monotonic()
 
-    def trade(self, key, value, mode="QUEUE", lot=None, market=False):
+    def trade(self, key, value, mode="QUEUE", market=False):
         start = time.monotonic_ns()
         if not self.lock.acquire(False):
             raise ValueError("上一操作处理中")
@@ -448,7 +451,7 @@ class Panel:
                 if qty % step or qty < state.get("marketMinimum",state["minimum"]) or qty > state.get("marketMaximum",state["maximum"]):
                     raise ValueError("数量不符合合约市价委托限制")
             side, leg = ACTIONS[key]
-            cid = (PREFIX + "l" + lot_token(lot) + uuid4().hex[:15] if lot else PREFIX + uuid4().hex[:26])
+            cid = PREFIX + uuid4().hex[:26]
             try:
                 params = dict(symbol=self.symbol,side=side,positionSide=leg,quantity=format(qty,"f"),
                               newClientOrderId=cid,newOrderRespType="ACK")
@@ -639,7 +642,6 @@ class ContractSession:
         self.catalog = {}
         self.catalog_time = 0
         self.pending = {}
-        self.ledger = None
         self.stream_lock = threading.Lock()
         self.connected = False
 
@@ -647,8 +649,6 @@ class ContractSession:
         with self.stream_lock:
             self.connected = connected
             self.active[1].live.connection(connected)
-            if self.ledger:
-                self.ledger.connection(connected)
             if connected:
                 panel = self.active[1]
                 with panel.orders_lock:
@@ -663,8 +663,6 @@ class ContractSession:
                     self.api.config = None
                 panel.spec_time = 0
             panel.live.event(event)
-            if self.ledger:
-                self.ledger.event(event)
             if event.get("e") == "ORDER_TRADE_UPDATE" and event["o"]["s"] == panel.symbol:
                 panel.pushed_order(event)
 
@@ -708,29 +706,11 @@ class ContractSession:
                         new.live.connection(self.connected)
                         self.active = (self.active[0] + 1, new)
                     new.market.start()
-                    if self.ledger:
-                        self.ledger.notify(target)
                 return self.selection()
             if path == "/leverage":
                 return dict(message=panel.change_leverage(payload.get("value")))
             before = panel.latest_ack
-            lot = payload.get("lot")
-            qty = payload.get("qty")
-            if lot:
-                rows = self.ledger.view(panel.symbol)
-                leg = {"a":"LONG","s":"SHORT"}.get(payload["key"])
-                row = next((r for r in rows["lots"] if r["id"]==lot and r["leg"]==leg),None)
-                if not rows["ready"] or not row:
-                    raise ValueError("仓位已变化")
-                with panel.orders_lock:
-                    prefix = PREFIX+"l"+lot_token(lot)
-                    if any(r.get("client","").startswith(prefix) and r["status"] in ("NEW","PARTIALLY_FILLED")
-                           for _,r in panel.order_cache.values()):
-                        raise ValueError("该笔已有平仓委托")
-                qty = row["qty"]
-            message = panel.trade(payload["key"], qty, payload.get("mode", "QUEUE"),lot,payload.get("market") is True)
-            if lot and panel.latest_ack != before:
-                self.ledger.bind_close(panel.symbol,str(panel.latest_ack),lot)
+            message = panel.trade(payload["key"],payload.get("qty"),payload.get("mode","QUEUE"),market=payload.get("market") is True)
             return dict(message=message, orderId=str(panel.latest_ack) if panel.latest_ack != before else None)
         finally:
             self.operations.release()
@@ -741,8 +721,6 @@ def start_streams(session):
     stream = UserStream(session.api, session.event, session.connection)
     if session.api.key:
         threading.Thread(target=session.api.trading.maintain, daemon=True).start()
-        session.ledger = LotLedger(session.api)
-        session.ledger.notify(session.active[1].symbol)
         threading.Thread(target=session.api.account_socket.maintain, daemon=True).start()
         threading.Thread(target=stream.run, daemon=True).start()
     return stream
@@ -827,8 +805,6 @@ def main():
                     selected.unknown = new.pending.get(panel.symbol)
                     profiles.select(name)
                     user_stream.stopped.set()
-                    if session.ledger:
-                        session.ledger.close()
                     panel.market.stopped.set()
                     session.api.trading.close()
                     session.api.account_socket.close()
@@ -862,8 +838,6 @@ def main():
                 elif self.path in ("/book", "/state"):
                     panel = session.checked(payload)
                     if self.path == "/state":
-                        if session.ledger and payload.get("force") is True:
-                            session.ledger.notify(panel.symbol)
                         data = panel.overview(payload.get("qty"), payload.get("mode","QUEUE"), payload.get("force") is True)
                     else:
                         data = panel.market.snapshot()
@@ -883,17 +857,16 @@ def main():
                         data["positionSizes"] = ({p["positionSide"]:p["positionAmt"] for p in panel.state["positions"]}
                                                  if panel.state else {})
                         data["positionSizes"].update(panel.live.position_sizes())
-                        data["ledger"] = session.ledger.view(panel.symbol) if session.ledger else {}
                         with panel.orders_lock:
                             data["lastOrder"] = panel.last_order
                         data["orderUncertain"] = bool(panel.unknown)
-                        data.update(locked=manual_lock, wallet=panel.wallet, closes=panel.close_details(),
+                        data.update(locked=manual_lock, wallet=panel.wallet, closes=panel.close_details(payload.get("qty")),
                                     ordersRevision=panel.orders_revision, pingMs=panel.api.trading.ping_ms,
                                     tradingReady=bool(panel.api.key) and panel.api.trading.ready, privateReady=session.connected)
                         state = panel.state
                         mode = payload.get("mode", "QUEUE")
                         levels = 5 if mode.endswith("_5") else 1
-                        if (state and time.monotonic() - panel.updated < 75
+                        if (state
                                 and min(len(data.get(side, [])) for side in ("asks", "bids")) >= levels):
                             data["preview"] = panel.streamed_preview(state, data, payload.get("qty"), mode)
                 else:
@@ -926,8 +899,6 @@ def main():
         pass
     finally:
         user_stream.stopped.set()
-        if session.ledger:
-            session.ledger.close()
         session.api.trading.close()
         session.api.account_socket.close()
         server.server_close()
