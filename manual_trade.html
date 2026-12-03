@@ -6,7 +6,6 @@
   color-scheme:dark; --canvas:#050609; --panel:#10131b; --field:#070a10;
   --line:#303442; --text:#f5f6f8; --muted:#c1c6d2; --paper:#b3a6ff;
   --long:#08d9d6; --short:#ff2f63; --ink:#171920;
-  --grid:repeating-linear-gradient(0deg,transparent 0 9px,#17192019 9px 10px),repeating-linear-gradient(90deg,transparent 0 9px,#17192019 9px 10px);
 }
 *{box-sizing:border-box}
 body{margin:0;height:100dvh;display:flex;flex-direction:column;background:var(--canvas);color:var(--text);font:14px/1.4 Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums}
@@ -52,7 +51,12 @@ h1{margin:0;font-size:24px;letter-spacing:-.03em}
 .grid[data-locked="true"] #w,.grid[data-locked="true"] #s{background-color:var(--short);color:#18040b}
 .grid[data-locked="true"] button:disabled kbd{background:#161920;color:white}
 .grid[data-locked="true"] button:enabled{box-shadow:inset 0 0 0 2px #ffffffa6}
-#a,#s,.closing-order{background-image:var(--grid)}
+/* Closing actions carry a small striped tab beside the keycap. */
+.grid :is(#a,#s)::after{
+  content:"";position:absolute;right:29px;top:9px;width:17px;height:10px;
+  background:repeating-linear-gradient(120deg,transparent 0 3px,currentColor 3px 5px);
+  opacity:.48;pointer-events:none
+}
 .grid button span{display:block;margin-top:4px;white-space:pre-line;font:500 12px/1.4 system-ui;overflow-wrap:anywhere}
 kbd{float:right;padding:1px 4px;border:1px solid currentColor;border-radius:3px;font:600 11px/1.4 monospace}
 .cancel{width:100%;text-align:left;padding:9px 10px;background:#414757}
@@ -268,20 +272,37 @@ kbd{float:none;font-family:inherit;font-size:10px;line-height:1.4;padding:0 3px;
   .toolbar input{width:63px}
 }
 /* Order strip and history use the same price ticket. */
-:root{--grid:repeating-linear-gradient(0deg,transparent 0 7px,#12233244 7px 8px),repeating-linear-gradient(90deg,transparent 0 7px,#12233244 7px 8px)}
+
 #orderStrip{display:flex;gap:5px;--ticket:clamp(76px,21vw,115px);align-items:stretch;min-height:42px}
 #stack,#recent{display:flex;gap:4px;align-items:center;overflow-x:auto;scrollbar-width:thin}
 #stack{max-width:calc(100% - var(--ticket) - 10px);border-right:1px solid #858b99;padding-right:5px}
 #stack:empty,#lastProgress:empty{display:none}
 #recent{flex:1;color:var(--muted);font-size:11px}
-.ticket{box-sizing:border-box;min-width:0;height:42px;display:flex;align-items:flex-start;justify-content:center;flex-direction:column;gap:1px;padding:3px 6px;border-radius:4px;color:var(--ink);background-color:var(--tone,#353946);font-variant-numeric:tabular-nums}
-.ticket strong,.ticket small{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:inherit}
-.ticket strong{font-size:15px;line-height:1.2}.ticket small{font-size:10px}
+.ticket{
+  position:relative;display:flex;flex-direction:column;justify-content:center;align-items:flex-start;
+  min-width:0;height:42px;gap:2px;padding:4px 7px 4px 11px;
+  background:#1b202a;color:#f2f5fa;border:1px solid #303744;border-radius:4px;
+  font-variant-numeric:tabular-nums
+}
+.ticket::before{
+  content:"";position:absolute;left:3px;top:7px;bottom:7px;width:3px;
+  background:var(--tone,#727987);border-radius:1px
+}
+.ticket.closing-order::before{
+  background:repeating-linear-gradient(to bottom,var(--tone,#727987) 0 4px,transparent 4px 6px)
+}
 .ticket.long-order{--tone:var(--long)}.ticket.short-order{--tone:var(--short)}
-.ticket.closing-order strong{background:var(--tone,#353946);border-radius:2px}
-.ticket.neutral{color:#e2e4ec}.ticket.pending{opacity:.55}
+.ticket strong,.ticket small{display:block;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.ticket strong{font-size:16px;font-weight:670;line-height:1.05;letter-spacing:-.025em}
+.ticket small{color:#b0bbca;font-size:10px;font-weight:500;line-height:1.15}
+.ticket.pending{opacity:.55}
 #orderStrip .ticket{flex:0 0 var(--ticket)}
-.ticket.next{outline:2px solid white;outline-offset:-2px}
+#orderStrip .ticket small{max-width:calc(100% - 24px)}
+#orderStrip .ticket::after{
+  content:attr(data-direction);position:absolute;right:5px;bottom:4px;
+  font-size:10px;font-weight:600;color:var(--tone,#a9b2bf)
+}
+.ticket.next{border-color:var(--tone,#b2bac6);box-shadow:inset 0 0 0 1px var(--tone,#b2bac6)}
 .ledger{display:flex;flex:1;min-height:105px;flex-direction:column;background:var(--panel);border-radius:5px;padding:5px}
 .ledger header{min-height:24px;padding:0 0 4px}.ledger h2{margin:0 auto 0 0;font-size:12px}
 .ledger header button{font-size:11px;padding:2px 6px;height:23px}
@@ -613,7 +634,7 @@ function ticketPrice(row,active){
 }
 function ticket(row,active=false){
   const node=document.createElement('button'),price=document.createElement('strong'),qty=document.createElement('small');
-  node.className='ticket';
+  node.className='ticket';node.dataset.direction=row.direction;
   if(active||Number(row.filled)>0){
     if(row.direction.endsWith('多'))node.classList.add('long-order');
     if(row.direction.endsWith('空'))node.classList.add('short-order');
