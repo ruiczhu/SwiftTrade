@@ -381,7 +381,7 @@ class Panel:
                 self.live.invalidate()
                 self.last_action = time.monotonic()
 
-    def trade(self, key, value, mode="QUEUE", market=False):
+    def trade(self, key, value, mode="QUEUE", market=False, order_id=None):
         start = time.monotonic_ns()
         if not self.lock.acquire(False):
             raise ValueError("上一操作处理中")
@@ -389,21 +389,26 @@ class Panel:
             if key == "cancel":
                 live = self.live.snapshot()
                 orders = list(live[1]) if live else list((self.state or {}).get("orders", []))
-                by_id = {str(o["orderId"]):o for o in orders if o.get("clientOrderId","").startswith(PREFIX)}
+                by_id = {str(o["orderId"]):o for o in orders if order_id is not None or o.get("clientOrderId","").startswith(PREFIX)}
                 with self.orders_lock:
                     for oid,(_,row) in self.order_cache.items():
                         if row["status"] not in ("NEW","PARTIALLY_FILLED"):
                             by_id.pop(oid,None)
-                        elif row.get("client","").startswith(PREFIX):
+                        elif order_id is not None or row.get("client","").startswith(PREFIX):
                             side,leg = next((pair for key,pair in ACTIONS.items()
                                              if {"q":"开多","w":"开空","a":"平多","s":"平空"}[key]==row["direction"]),("",""))
                             by_id[oid] = dict(orderId=oid,clientOrderId=row["client"],side=side,positionSide=leg,
                                               origQty=row["quantity"],executedQty=row["filled"])
-                own = list(by_id.values())
-                if not own:
-                    raise ValueError("没有本工具可撤的挂单")
-                order = max(own, key=lambda o: int(o["orderId"]))
-                receipt = self.api.cancel(self.symbol, order["clientOrderId"])
+                if order_id is not None:
+                    order = by_id.get(str(order_id))
+                    if order is None:
+                        raise ValueError("该订单已结束或不在当前挂单中")
+                    receipt = self.api.write("DELETE", dict(symbol=self.symbol, orderId=int(order_id)))
+                else:
+                    if not by_id:
+                        raise ValueError("没有本工具可撤的挂单")
+                    order = max(by_id.values(), key=lambda o: int(o["orderId"]))
+                    receipt = self.api.cancel(self.symbol, order["clientOrderId"])
                 if isinstance(receipt,dict) and receipt.get("status")=="CANCELED":
                     oid = str(order["orderId"])
                     stamp = receipt.get("updateTime") or int(time.time()*1000)
@@ -552,6 +557,7 @@ class Panel:
                 timing.setdefault("filledAt",stamp)
         row["priceMatch"] = ("MARKET" if raw.get("type")=="MARKET" else raw.get("priceMatch")) or (previous[1].get("priceMatch") if previous else None)
         row["client"] = raw.get("clientOrderId") or (previous[1].get("client") if previous else "")
+        row["updated"] = stamp
         row["timing"] = timing
         # A minimal ACK has no exchange timestamp. The first exchange update wins.
         if previous is None or previous[1] != row:
@@ -562,7 +568,7 @@ class Panel:
             self.last_order = row
         if row["status"] not in working:
             finished = sorted((r for _, r in self.order_cache.values() if r["status"] not in working),
-                              key=lambda r: (r["time"], int(r["id"])), reverse=True)
+                              key=lambda r: (r["updated"], int(r["id"])), reverse=True)
             for expired in finished[20:]:
                 self.order_cache.pop(expired["id"])
 
@@ -720,7 +726,7 @@ class ContractSession:
             if path == "/leverage":
                 return dict(message=panel.change_leverage(payload.get("value")))
             before = panel.latest_ack
-            message = panel.trade(payload["key"],payload.get("qty"),payload.get("mode","QUEUE"),market=payload.get("market") is True)
+            message = panel.trade(payload["key"],payload.get("qty"),payload.get("mode","QUEUE"),market=payload.get("market") is True, order_id=payload.get("orderId"))
             return dict(message=message, orderId=str(panel.latest_ack) if panel.latest_ack != before else None)
         finally:
             self.operations.release()
