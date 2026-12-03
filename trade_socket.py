@@ -16,7 +16,8 @@ TRADE_URL = "wss://ws-fapi.binance.com/ws-fapi/v1"
 
 
 class TradeSocket:
-    def __init__(self, api):
+    def __init__(self, api, channel="交易"):
+        self.channel = channel
         self.api = api
         self.lock = threading.Lock()
         self.ws = None
@@ -39,7 +40,7 @@ class TradeSocket:
         while not self.stopped.is_set():
             if not self.ready:
                 try:
-                    ws = self.api.websocket(TRADE_URL, ping_interval=5, open_timeout=5, close_timeout=1)
+                    ws = self.api.websocket(TRADE_URL, channel=self.channel, ping_interval=5, open_timeout=5, close_timeout=1)
                     with self.lock:
                         if self.stopped.is_set():
                             ws.close()
@@ -76,7 +77,7 @@ class TradeSocket:
                 params["signature"] = hmac.digest(self.api.secret.encode(), payload.encode(), "sha256").hex()
             rid = uuid4().hex
             try:
-                READ_BACKOFF.count(method)
+                READ_BACKOFF.count("WS " + method)
                 sent = time.monotonic_ns()
                 if attempts is not None:
                     attempts.append(sent)
@@ -138,7 +139,7 @@ class UserStream:
             try:
                 key = self.listen_key()
                 url = "wss://fstream.binance.com/private/ws/" + quote(key, safe="")
-                with self.api.websocket(url, open_timeout=6, close_timeout=1) as ws:
+                with self.api.websocket(url, channel="账户推送", open_timeout=6, close_timeout=1) as ws:
                     self.api.report("账户推送")
                     self.on_connection(True)
                     delay = 1

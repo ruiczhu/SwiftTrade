@@ -1,4 +1,5 @@
 """本机手动合约交易面板。运行 python manual_trade.py 打开窗口。"""
+import fcntl
 import json
 import re
 import secrets
@@ -34,7 +35,7 @@ class ManualExchange(Binance):
         self.config = None
         self.config_at = 0
         self.trading = TradeSocket(self)
-        self.account_socket = TradeSocket(self)
+        self.account_socket = TradeSocket(self, "账户查询")
 
     catalog_guard = threading.Lock()
     catalog_snapshot = None
@@ -814,6 +815,23 @@ def start_streams(session):
 
 def main():
     error_log.initialize()
+    STORE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Keep the descriptor open for the full lifetime of the service.
+    with (STORE / "instance.lock").open("a") as instance:
+        try:
+            fcntl.flock(instance, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("SwiftTrade 已在运行，请使用已打开的窗口。", flush=True)
+            return
+        egress = Binance().public_ip()
+        READ_BACKOFF.restore(STORE / "read-backoff", egress)
+        error_log.logger.info("启动公网出口 %s，后台读取截止时间 %s", egress or "未知",
+                              time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(READ_BACKOFF.until))
+                              if READ_BACKOFF.until else "无限制")
+        run_panel()
+
+
+def run_panel():
     profiles = Profiles()
     session = ContractSession(ManualExchange(profiles.pair(profiles.active())))
     user_stream = start_streams(session)
@@ -823,7 +841,32 @@ def main():
     token = secrets.token_urlsafe(32)
     page = Path(__file__).with_name("manual_trade.html").read_bytes()
 
+    windows_lock = threading.Lock()
+    windows = 0
+    exit_after = time.monotonic() + 90
+    stopping = threading.Event()
+
     class Handler(BaseHTTPRequestHandler):
+        def window_connection(self):
+            nonlocal windows, exit_after
+            with windows_lock:
+                windows += 1
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                while not stopping.is_set():
+                    self.wfile.write(b": window\n\n")
+                    self.wfile.flush()
+                    stopping.wait(2)
+            except OSError:
+                pass
+            finally:
+                with windows_lock:
+                    windows -= 1
+                    exit_after = time.monotonic() + 8
+
         def log_message(self, *args):
             pass
 
@@ -909,6 +952,8 @@ def main():
                 if not 0 < length <= 4096:
                     raise ValueError("请求长度无效")
                 payload = json.loads(self.rfile.read(length))
+                if self.path == "/window":
+                    return self.window_connection()
                 if self.path == "/logs":
                     subprocess.run(["/usr/bin/open",str(error_log.DIRECTORY)],check=True,timeout=5)
                     data = {}
@@ -990,14 +1035,25 @@ def main():
         webbrowser.open(url)
     print("本机 SwiftTrade 窗口已打开。按 Ctrl+C 关闭服务。", flush=True)
     try:
-        server.serve_forever()
+        server.timeout = 0.5
+        while True:
+            server.handle_request()
+            READ_BACKOFF.flush_minutes()
+            with windows_lock:
+                if not windows and time.monotonic() >= exit_after:
+                    break
     except KeyboardInterrupt:
         pass
     finally:
-        user_stream.stopped.set()
-        session.api.trading.close()
-        session.api.account_socket.close()
+        stopping.set()
+        # Let an already submitted operation finish before closing its sockets.
+        with writes:
+            session.active[1].market.stopped.set()
+            user_stream.stopped.set()
+            session.api.trading.close()
+            session.api.account_socket.close()
         server.server_close()
+        READ_BACKOFF.flush_minutes(final=True)
 
 
 if __name__ == "__main__":

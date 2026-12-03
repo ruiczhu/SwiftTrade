@@ -65,7 +65,7 @@ class Market:
         delay = 2
         while not self.stopped.is_set():
             try:
-                with self.api.websocket(BASE + path, open_timeout=6, close_timeout=1) as ws:
+                with self.api.websocket(BASE + path, channel=source, open_timeout=6, close_timeout=1) as ws:
                     with self.lock:
                         self.issues.pop(source, None)
                     while not self.stopped.is_set():

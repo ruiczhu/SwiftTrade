@@ -889,6 +889,21 @@ async function init(){
   catch(e){el('health').textContent=e.message;setTimeout(init,1200)}
 }
 document.addEventListener("visibilitychange",()=>{if(!document.hidden&&selection.symbol){refresh();updateHistory()}});
+let windowConnection;
+async function keepWindowOpen(){
+  const controller=new AbortController();
+  windowConnection=controller;
+  try{
+    const response=await fetch('/window',{method:'POST',headers:{'X-Panel':token},
+      body:'{}',signal:controller.signal});
+    if(!response.ok)return;
+    const stream=response.body.getReader();
+    while(!(await stream.read()).done){}
+  }catch(e){/* A reload or closed window releases its connection. */}
+  if(!controller.signal.aborted)setTimeout(keepWindowOpen,1000);
+}
+window.addEventListener('pagehide',()=>windowConnection?.abort());
+window.addEventListener('pageshow',keepWindowOpen);
 bookView({});render();init();setInterval(render,500);
 </script>
 </html>

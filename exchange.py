@@ -1,7 +1,9 @@
 """币安 U 本位合约 REST 客户端。只向固定官方主机签名，写请求不做网络重试。"""
 
+from collections import Counter
 import os
 import sys
+import ipaddress
 import hmac
 import json
 import time
@@ -89,7 +91,14 @@ def diagnostic(exc):
                     until = int(parsedate_to_datetime(retry).timestamp() * 1000)
                 except (ValueError, TypeError, OverflowError):
                     pass
-    return dict(reason=label, status=status, code=code, until=until)
+    result = dict(reason=label, status=status, code=code, until=until)
+    match = re.search(r"\bIP\(([^)]+)\)", message, re.I)
+    if match:
+        try:
+            result["ip"] = str(ipaddress.ip_address(match[1]))
+        except ValueError:
+            pass
+    return result
 
 
 class ReadBackoff:
@@ -99,6 +108,59 @@ class ReadBackoff:
         self.counts = {}
         self.weight = None
         self.first_limit = None
+        self.storage = None
+        self.minutes = {}
+
+        self.egress = None
+        self.deadlines = {}
+
+    def restore(self, path, egress=None):
+        self.storage = path
+        self.egress = egress
+        try:
+            saved = json.loads(path.read_text())
+        except (FileNotFoundError, ValueError):
+            saved = 0
+        now = time.time()
+        if isinstance(saved, dict):
+            self.deadlines = {ip: t for ip,t in saved.items()
+                              if isinstance(t,(int,float)) and t > now}
+        else:
+            # Migrate the legacy single deadline using IPs reported by Binance.
+            log = error_log.DIRECTORY / "errors.log"
+            if log.exists():
+                pairs = re.findall(r"HTTP 418 / -1003:[^\n]*?IP\(([^)]+)\) banned until (\d{13})",
+                                   log.read_text(errors="replace"))
+                for ip, stamp in pairs:
+                    deadline = int(stamp)/1000
+                    if deadline > now:
+                        self.deadlines[ip] = max(self.deadlines.get(ip,0), deadline)
+            if isinstance(saved,(int,float)) and saved > now and not any(
+                    abs(saved-t)<1 for t in self.deadlines.values()):
+                self.deadlines["unknown"] = saved
+        if egress:
+            self.until = max(self.deadlines.get(egress,0), self.deadlines.get("unknown",0))
+        else:
+            self.until = max(self.deadlines.values(),default=0)
+        self.persist()
+
+    def persist(self):
+        if self.storage:
+            temp = self.storage.with_suffix(".tmp")
+            try:
+                temp.write_text(json.dumps(self.deadlines))
+                temp.replace(self.storage)
+            except OSError as exc:
+                error_log.record("保存退避时间", exc)
+
+    def flush_minutes(self, final=False):
+        current = int(time.time() // 60)
+        with self.lock:
+            ready = [(minute, self.minutes.pop(minute)) for minute in sorted(self.minutes)
+                     if final or minute < current]
+        for minute, counts in ready:
+            label = time.strftime("%Y-%m-%d %H:%M", time.localtime(minute * 60))
+            error_log.logger.info("币安出站 %s %s", label, json.dumps(counts, ensure_ascii=False, sort_keys=True))
 
     def observe(self, exc):
         info = diagnostic(exc)
@@ -116,13 +178,19 @@ class ReadBackoff:
                 delay = 60
         deadline = max(now + (delay if retry or not info["until"] else 0), (info["until"] or 0)/1000)
         with self.lock:
-            if deadline >= self.until:
-                self.until = deadline
+            # With split routing, remember both the observed route and Binance's IP.
+            keys = {key for key in (self.egress, info.get("ip")) if key} or {"unknown"}
+            for key in keys:
+                self.deadlines[key] = max(deadline, self.deadlines.get(key,0))
+            self.until = max(deadline, self.until)
+            self.persist()
             if self.first_limit is None:
                 self.first_limit = int(now)
 
     def count(self, source):
         with self.lock:
+            minute = int(time.time() // 60)
+            self.minutes.setdefault(minute, Counter())[source] += 1
             self.counts[source] = self.counts.get(source, 0) + 1
 
     def usage(self, headers):
@@ -138,7 +206,7 @@ class ReadBackoff:
     def check(self):
         with self.lock:
             if time.time() < self.until:
-                raise ValueError("后台读取退避至 "+time.strftime("%H:%M:%S",time.localtime(self.until)))
+                raise ValueError("后台读取退避至 "+time.strftime("%Y-%m-%d %H:%M:%S %Z",time.localtime(self.until)))
 
 
 READ_BACKOFF = ReadBackoff()
@@ -179,10 +247,23 @@ class Binance:
                     self.extra_ca = True
         return connect()
 
-    def open_http(self, request):
-        return self.connect_tls(lambda: self.opener.open(request, timeout=7))
+    def public_ip(self):
+        # Same HTTPS opener, proxy discovery and trust store as REST, without credentials.
+        request = Request("https://api64.ipify.org")
+        try:
+            with self.connect_tls(lambda: self.opener.open(request, timeout=3)) as response:
+                return str(ipaddress.ip_address(response.read(64).decode("ascii").strip()))
+        except (OSError, ValueError) as exc:
+            error_log.record("启动时检测公网出口失败", exc)
+            return None
 
-    def websocket(self, url, **options):
+    def open_http(self, request):
+        def connect():
+            READ_BACKOFF.count("REST " + request.selector.split("?", 1)[0])
+            return self.opener.open(request, timeout=7)
+        return self.connect_tls(connect)
+
+    def websocket(self, url, *, channel, **options):
         from websockets.sync.client import connect
         from websockets.proxy import get_proxy
         from websockets.uri import parse_uri
@@ -190,8 +271,11 @@ class Binance:
         if proxy and proxy.startswith("https://"):
             options["proxy_ssl"] = self.context
         READ_BACKOFF.check()
+        def handshake():
+            READ_BACKOFF.count("WS 握手 " + channel)
+            return connect(url, ssl=self.context, proxy=proxy, **options)
         try:
-            return self.connect_tls(lambda: connect(url, ssl=self.context, proxy=proxy, **options))
+            return self.connect_tls(handshake)
         except Exception as exc:
             READ_BACKOFF.observe(exc)
             raise
@@ -256,7 +340,6 @@ class Binance:
             url += "?" + query
         req = Request(url, data=data, method=method, headers=headers)
         try:
-            READ_BACKOFF.count(path)
             with self.open_http(req) as resp:
                 READ_BACKOFF.usage(resp.headers)
                 result = json.load(resp)
