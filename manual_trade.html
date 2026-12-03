@@ -49,14 +49,13 @@ h1{margin:0;font-size:24px;letter-spacing:-.03em}
 #w:disabled,#s:disabled{background-color:#542139;color:#fff1f5}
 .grid[data-locked="true"] #q,.grid[data-locked="true"] #a{background-color:var(--long);color:#041213}
 .grid[data-locked="true"] #w,.grid[data-locked="true"] #s{background-color:var(--short);color:#18040b}
-.grid[data-locked="true"] button:disabled kbd{background:#161920;color:white}
 .grid[data-locked="true"] button:enabled{box-shadow:inset 0 0 0 2px #ffffffa6}
-/* Closing actions carry a small striped tab beside the keycap. */
-.grid :is(#a,#s)::after{
-  content:"";position:absolute;right:29px;top:9px;width:17px;height:10px;
-  background:repeating-linear-gradient(120deg,transparent 0 3px,currentColor 3px 5px);
-  opacity:.48;pointer-events:none
-}
+/* Shared order marker: a continuous rail for opens, three strokes for closes. */
+.order-label{display:inline-flex;gap:5px;align-items:center;vertical-align:middle;font:inherit}
+.order-label::before{content:"";width:5px;height:16px;background:currentColor;border-radius:1px}
+.grid .close-action,.ticket.closing-order{--order-marker:repeating-linear-gradient(to bottom,currentColor 0 4px,transparent 4px 6px)}
+.close-action .order-label::before{background:var(--order-marker)}
+
 .grid button span{display:block;margin-top:4px;white-space:pre-line;font:500 12px/1.4 system-ui;overflow-wrap:anywhere}
 kbd{float:right;padding:1px 4px;border:1px solid currentColor;border-radius:3px;font:600 11px/1.4 monospace}
 .cancel{width:100%;text-align:left;padding:9px 10px;background:#414757}
@@ -102,7 +101,6 @@ button,.statusbar button{background:#1d2030}
 .grid button span{line-height:1.55}
 #q:disabled,#a:disabled,.grid[data-locked="true"] :is(#q,#a):disabled{background-color:#16b4b1;color:#031719}
 #w:disabled,#s:disabled,.grid[data-locked="true"] :is(#w,#s):disabled{background-color:#e14b74;color:#210711}
-.grid[data-locked="true"] button:disabled kbd{background:transparent;color:inherit}
 .grid[data-locked="true"] button:enabled{box-shadow:none}
 .trade-tools{display:flex;gap:7px}.trade-tools button{height:38px}.cancel{flex:1;background:#222136}
 #manualLock{flex:none;color:var(--paper);background:#201c32}
@@ -112,7 +110,6 @@ button,.statusbar button{background:#1d2030}
 .statusbar button{color:var(--paper);border:1px solid var(--line)}
 select{appearance:none;padding-right:36px;background-image:linear-gradient(45deg,transparent 50%,#c1bed8 50%),linear-gradient(135deg,#c1bed8 50%,transparent 50%);background-size:5px 5px;background-position:calc(100% - 18px) center,calc(100% - 13px) center;background-repeat:no-repeat}
 .statusbar button{display:inline-flex;align-items:center;justify-content:center;height:28px;line-height:1;padding:0 9px}
-.grid[data-locked="true"] button:enabled kbd{background:var(--ink);color:white;border-color:var(--ink)}
 .grid[data-locked="true"] button:enabled{box-shadow:inset 0 0 0 2px #ffffff75}
 .grid[data-locked="true"] button:disabled{box-shadow:inset 0 1px 0 #ffffff40}
 #manualLock{min-width:6em}
@@ -227,7 +224,7 @@ kbd{float:none;font-family:inherit;font-size:10px;line-height:1.4;padding:0 3px;
 #manualLock kbd,.statusbar kbd{margin-left:0}
 .grid{margin:0;gap:5px}
 .grid button{min-height:0;padding:6px 7px;font-size:16px;line-height:1.2;border-radius:5px}
-.grid kbd{position:absolute;right:7px;top:7px}
+.grid kbd{opacity:1;background:#18212a;color:#f1f4f8;border-color:#18212a;position:absolute;right:7px;top:7px}
 .trade-amount{font-size:18px;line-height:23px;margin:0 5px;padding:0 5px}
 .grid button>span{grid-template-columns:repeat(4,minmax(0,1fr));gap:2px;margin-top:5px}
 .cell{padding:2px 3px;line-height:1.2}
@@ -289,7 +286,7 @@ kbd{float:none;font-family:inherit;font-size:10px;line-height:1.4;padding:0 3px;
   background:var(--tone,#727987);border-radius:1px
 }
 .ticket.closing-order::before{
-  background:repeating-linear-gradient(to bottom,var(--tone,#727987) 0 4px,transparent 4px 6px)
+  color:var(--tone,#727987);height:22px;top:50%;bottom:auto;transform:translateY(-50%);background:var(--order-marker)
 }
 .ticket.long-order{--tone:var(--long)}.ticket.short-order{--tone:var(--short)}
 .ticket strong,.ticket small{display:block;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
@@ -306,7 +303,7 @@ kbd{float:none;font-family:inherit;font-size:10px;line-height:1.4;padding:0 3px;
 .ledger{display:flex;flex:1;min-height:105px;flex-direction:column;background:var(--panel);border-radius:5px;padding:5px}
 .ledger header{min-height:24px;padding:0 0 4px}.ledger h2{margin:0 auto 0 0;font-size:12px}
 .ledger header button{font-size:11px;padding:2px 6px;height:23px}
-#hideCanceled[aria-pressed=true]{color:var(--paper)}
+#hideCanceled{color:var(--paper)}
 #sortOrders{width:25px;display:grid;place-items:center}
 #sortOrders::before{content:"";width:12px;height:12px;box-sizing:border-box;border:1.5px solid currentColor;border-radius:50%;background:linear-gradient(currentColor,currentColor) 50% 28%/1px 4px no-repeat,linear-gradient(currentColor,currentColor) 68% 59%/4px 1px no-repeat}
 #sortOrders.price::before{border:0;border-radius:0;background:linear-gradient(currentColor,currentColor) left top/12px 2px no-repeat,linear-gradient(currentColor,currentColor) left center/8px 2px no-repeat,linear-gradient(currentColor,currentColor) left bottom/4px 2px no-repeat}
@@ -327,8 +324,8 @@ kbd{float:none;font-family:inherit;font-size:10px;line-height:1.4;padding:0 3px;
 
 <div class="layout"><section id="tradeArea"><div class="toolbar"><label>数量 <input id="qty" autocomplete="off" inputmode="decimal" placeholder="回车锁定"></label><select id="match" aria-label="委托挂价方式"><option value="QUEUE">同向 1</option><option value="QUEUE_5">同向 5</option><option value="OPPONENT">对手 1</option><option value="OPPONENT_5">对手 5</option></select><select id="leverage" aria-label="合约杠杆"><option value="">杠杆</option><option value="1">1×</option><option value="5">5×</option><option value="10">10×</option><option value="15">15×</option><option value="20">20×</option></select><div class="trade-tools"><button id="cancel" class="cancel">撤单 <span id="cancelCount">0</span><kbd>Space</kbd></button><button id="flatten">双向全平</button><button id="manualLock" aria-pressed="false"><span>锁定</span><kbd>L</kbd></button></div></div><small id="hint" hidden></small><span id="unit" hidden></span>
 <div class="grid">
-<button id="q" disabled>开多<b class="trade-amount">—</b><kbd>Q</kbd><span></span></button><button class="short" id="w" disabled>开空<b class="trade-amount">—</b><kbd>W</kbd><span></span></button>
-<button id="a" disabled>平多<b class="trade-amount">—</b><kbd>A</kbd><span></span></button><button class="short" id="s" disabled>平空<b class="trade-amount">—</b><kbd>S</kbd><span></span></button>
+<button id="q" disabled><strong class="order-label">开多</strong><b class="trade-amount">—</b><kbd>Q</kbd><span></span></button><button class="short" id="w" disabled><strong class="order-label">开空</strong><b class="trade-amount">—</b><kbd>W</kbd><span></span></button>
+<button class="close-action" id="a" disabled><strong class="order-label">平多</strong><b class="trade-amount">—</b><kbd>A</kbd><span></span></button><button class="short close-action" id="s" disabled><strong class="order-label">平空</strong><b class="trade-amount">—</b><kbd>S</kbd><span></span></button>
 </div>
 
 
@@ -337,7 +334,7 @@ kbd{float:none;font-family:inherit;font-size:10px;line-height:1.4;padding:0 3px;
 <footer id="result" role="status"></footer>
 </section></div>
 
-<section class="ledger"><header><h2>历史订单</h2><button id="hideCanceled" aria-pressed="true">隐藏撤单</button><button id="sortOrders" aria-label="按完成时间排序，点击切换为价格排序"></button></header>
+<section class="ledger"><header><h2>历史订单</h2><button id="hideCanceled">显示撤单</button><button id="sortOrders" aria-label="按完成时间排序，点击切换为价格排序"></button></header>
 <div class="groups"><b>多仓</b><b>空仓</b></div><div id="columns"></div></section></main><footer class="statusbar"><button id="logs" title="在 Finder 中打开错误日志文件夹">日志</button><small>v0.7.0-dev</small><span id="quoteState"></span><span id="connection"></span><span id="rateNotice" role="status"></span><span id="health" role="status"></span><button id="reload">刷新<kbd>R</kbd></button><button id="keys">密钥配置</button></footer>
 <script>
 const el=id=>document.getElementById(id), qty=el('qty'), token=location.hash.slice(1)||sessionStorage.panelToken;
@@ -666,7 +663,7 @@ function paintOrders(){
   });
 }
 el('hideCanceled').onclick=()=>{
-  hideCanceled=!hideCanceled;el('hideCanceled').setAttribute('aria-pressed',String(hideCanceled));paintOrders();
+  hideCanceled=!hideCanceled;el('hideCanceled').textContent=hideCanceled?'显示撤单':'隐藏撤单';paintOrders();
 };
 el('sortOrders').onclick=()=>{
   byPrice=!byPrice;el('sortOrders').classList.toggle('price',byPrice);
