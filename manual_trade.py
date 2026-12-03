@@ -167,6 +167,8 @@ class Panel:
         self.history_sync.set()
         self.history_warning = ""
         self.latest_ack = 0
+        self.projected_cache = None
+        self.balance_update = None
         self.wallet = None
         self.spec = None
         self.spec_time = 0
@@ -243,14 +245,15 @@ class Panel:
     def _refresh(self):
         start = time.monotonic()
         spec = self.settings()
+        version = self.live.version
+        balance_before = self.balance_update
         account = self.private("/fapi/v3/account")
         asset = next(a for a in account["assets"] if a["asset"] == self.margin)
         if spec["multi_asset"]:
             balance, equity, unit = account["totalWalletBalance"], account["totalMarginBalance"], "USD"
         else:
             balance, equity, unit = asset["walletBalance"], asset["marginBalance"], self.margin
-        self.wallet = dict(balance=balance, equity=equity, unit=unit, readAt=time.time_ns() // 1_000_000)
-        version = self.live.version
+        wallet = dict(balance=balance, equity=equity, unit=unit, readAt=time.time_ns() // 1_000_000)
         positions = self.private("/fapi/v3/positionRisk")
         live = self.live.snapshot()
         reuse_orders = live is not None and not self.unknown and time.monotonic()-self.orders_checked_at < 900
@@ -268,6 +271,20 @@ class Panel:
                          available=D(account["availableBalance"]),
                          otherMM=max(D(0), D(account["totalMaintMargin"]) -
                                      sum(D(p["maintMargin"]) for p in current)))
+        # Anchor the delta to the same exchange response as availableBalance.
+        # The position-risk read below the account read can span another fill.
+        if version != self.live.version and "positions" in account:
+            legs = [p for p in account["positions"] if p["symbol"] == self.symbol]
+            if all("positionInitialMargin" in p and "openOrderInitialMargin" in p
+                   and "unrealizedProfit" in p for p in legs):
+                state["marginAnchor"] = sum((D(p["positionInitialMargin"]) + D(p["openOrderInitialMargin"])
+                                             for p in legs), D(0))
+                state["pnlAnchor"] = sum((D(p["unrealizedProfit"]) for p in legs), D(0))
+        if "marginAnchor" not in state and self.state and self.live.synced and version != self.live.version:
+            return self.state
+        state.update(wallet=wallet, assetBalance=asset.get("walletBalance"),
+                     balanceTime=int(asset.get("updateTime") or (balance_before or (0,))[0]))
+        self.wallet = wallet
         self.live.reconcile(version, current, orders)
         self.state, self.updated = state, start
         return state
@@ -296,7 +313,34 @@ class Panel:
         maximum = (limit / state["step"]).to_integral_value(rounding=ROUND_FLOOR) * state["step"]
         return price, held, maximum
 
-    def streamed_state(self, state):
+    def balance_event(self, event):
+        for asset in event["a"].get("B", []):
+            if asset["a"] == self.margin and "wb" in asset:
+                stamp = int(event["T"])
+                if not self.balance_update or stamp >= self.balance_update[0]:
+                    self.balance_update = (stamp, D(asset["wb"]))
+
+    @staticmethod
+    def margin_and_pnl(positions, orders, mark, leverage):
+        used = pnl = D(0)
+        for position in positions:
+            size = D(position["positionAmt"])
+            used += abs(size) * mark
+            pnl += size * (mark - D(position["entryPrice"]))
+        for order in orders:
+            if (order["side"], order["positionSide"]) in (ACTIONS["q"], ACTIONS["w"]):
+                price = D(order.get("price") or 0) or mark
+                used += (D(order["origQty"]) - D(order["executedQty"])) * price
+        return used / leverage, pnl
+
+    def streamed_state(self, state, book=None):
+        # Reuse the display projection on order entry when its inputs still match.
+        baseline = state
+        reference = (book.get("mark") or book["bids"][0]) if book and book.get("bids") else None
+        inputs = (self.live.version, self.balance_update, reference)
+        cached = self.projected_cache
+        if cached and cached[0] is baseline and cached[1] == inputs:
+            return cached[2]
         live = self.live.snapshot()
         changed = False
         if live:
@@ -308,12 +352,33 @@ class Panel:
                 changed |= D(size) != D(old.get("positionAmt", 0)) or D(entry) != D(old.get("entryPrice", 0))
                 if D(size):
                     positions.append(dict(old, positionSide=leg, positionAmt=size, entryPrice=entry))
+            if book and book.get("bids"):
+                mark = D(book.get("mark") or book["bids"][0])
+                baseline_mark = next((D(p["markPrice"]) for p in state["positions"]
+                                      if D(p.get("markPrice") or 0) > 0), mark)
+                previous_margin, previous_pnl = self.margin_and_pnl(
+                    state["positions"], state["orders"], baseline_mark, state["lev"])
+                if "marginAnchor" in state:
+                    previous_margin = state["marginAnchor"]
+                    previous_pnl = state["pnlAnchor"]
+                margin, pnl = self.margin_and_pnl(positions, orders, mark, state["lev"])
+                update = self.balance_update
+                cash_delta = D(0)
+                if update and update[0] >= state.get("balanceTime", 0) and state.get("assetBalance") is not None:
+                    cash_delta = update[1] - D(state["assetBalance"])
+                pnl_delta = pnl - previous_pnl
+                free_delta = cash_delta + previous_margin - margin
+                if not state["isolated"]:
+                    free_delta += pnl_delta
+                state = dict(state, available=max(D(0), state["available"] + free_delta))
+                if "wallet" in state:
+                    wallet = state["wallet"]
+                    state["wallet"] = dict(wallet, balance=str(D(wallet["balance"]) + cash_delta),
+                                           equity=str(D(wallet["equity"]) + cash_delta + pnl_delta))
             state = dict(state, orders=orders, positions=positions)
-        return state, changed
-
-    def streamed_preview(self, state, book, value, mode):
-        state, changed = self.streamed_state(state)
-        return self.preview(state, book, value, mode, changed)["details"]
+        result = state, changed
+        self.projected_cache = (baseline, inputs, result)
+        return result
 
     def close_details(self, value=None):
         snapshot = self.live.snapshot()
@@ -447,8 +512,9 @@ class Panel:
             elif closes is not None:
                 maximum = D(closes[key]["maximum"])
             else:
-                state, _ = self.streamed_state(state)
-                price, _, maximum = self.metrics(state, self.book(), key, mode)
+                book = self.book()
+                state, _ = self.streamed_state(state, book)
+                price, _, maximum = self.metrics(state, book, key, mode)
             if key in "as" and closes is None and (not market or state is baseline):
                 reserved = sum(size for leg,size,stamp in self.close_reservations.values()
                                if leg==key and stamp>=self.updated)
@@ -613,7 +679,9 @@ class Panel:
         state = self.state
         if force or state is None or time.monotonic() - self.updated >= 60:
             state = self.refresh()
-        return self.preview(state, self.book(), value, mode)
+        book = self.book()
+        state, changed = self.streamed_state(state, book)
+        return self.preview(state, book, value, mode, changed)
 
     def preview(self, state, book, value, mode, risk_pending=False):
         qty = amount(value) if value else None
@@ -678,6 +746,8 @@ class ContractSession:
                 with self.api.config_lock:
                     self.api.config = None
                 panel.spec_time = 0
+            if event.get("e") == "ACCOUNT_UPDATE":
+                panel.balance_event(event)
             panel.live.event(event)
             if event.get("e") == "ORDER_TRADE_UPDATE" and event["o"]["s"] == panel.symbol:
                 panel.pushed_order(event)
@@ -890,7 +960,9 @@ def main():
                         levels = 5 if mode.endswith("_5") else 1
                         if (state
                                 and min(len(data.get(side, [])) for side in ("asks", "bids")) >= levels):
-                            data["preview"] = panel.streamed_preview(state, data, payload.get("qty"), mode)
+                            projected, changed = panel.streamed_state(state, data)
+                            data["wallet"] = projected.get("wallet", panel.wallet)
+                            data["preview"] = panel.preview(projected, data, payload.get("qty"), mode, changed)["details"]
                 else:
                     return self.reply(404, {})
             except ExchangeError as exc:

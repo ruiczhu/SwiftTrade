@@ -362,10 +362,11 @@ async function api(path,data){
 let manualLocked=null, lockPending=false, lockRevision=0, refreshing=false;
 let walletAt=0, liveCloses=null, tradingReady=false, lastGray='',localLinkLost=false;
 function showWallet(wallet){
-  if(!wallet||wallet.readAt===walletAt)return;
+  if(!wallet)return;
   walletAt=wallet.readAt;
   for(const key of ['balance','equity']){
-    el(key).textContent=Number(wallet[key]).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2})+' '+wallet.unit;
+    const text=Number(wallet[key]).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2})+' '+wallet.unit;
+    if(el(key).textContent!==text)el(key).textContent=text;
   }
 }
 let positionSizes={},armTimer,holdTimer;
@@ -533,9 +534,9 @@ async function refresh(force=false){
   clearTimeout(timer);if(document.hidden)return;if(!activeProfile){el('health').textContent='请在密钥配置中添加并启用账户';return}if(polling){forceQueued||=force;return}
   polling=true;const rev=revision,start=Date.now();
   try{const x=await api('state',{qty:locked,mode:match.value,force});
-    if(rev===revision){detail=x.details;stateAt=start;currentLev=x.lev;maxLev=x.maxLev;
+    if(rev===revision){if(stateAt<=start){detail=x.details;stateAt=start}currentLev=x.lev;maxLev=x.maxLev;
       el('health').textContent='';}
-  }catch(e){if(rev===revision){stateAt=0;el('health').textContent=e.message}}
+  }catch(e){if(rev===revision){if(stateAt<=start)stateAt=0;el('health').textContent=e.message}}
   finally{polling=false;render();if(forceQueued){forceQueued=false;await refresh(true)}else timer=setTimeout(refresh,rev===revision?60000:0)}
 }
 qty.addEventListener('focus',()=>{if(locked){locked='';qty.value='';qty.readOnly=false;revision++;detail=null;el('hint').textContent='回车锁定数量';render()}});

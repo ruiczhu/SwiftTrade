@@ -205,6 +205,7 @@ class LivePositions:
             self.orders = {int(o["orderId"]): o for o in orders}
             self.pending_fills.clear()
             self.cancel_gaps.clear()
+            self.version += 1
             self.synced = time.monotonic()
 
     def canceled(self, order_id, receipt):
@@ -258,7 +259,7 @@ class LivePositions:
                 self.latest_seen = max(self.latest_seen, order_id)
                 if not terminal:
                     self.orders[order_id] = dict(orderId=order_id, clientOrderId=o["c"],
-                        positionSide=o["ps"], side=o["S"], origQty=o["q"], executedQty=o["z"])
+                        positionSide=o["ps"], side=o["S"], origQty=o["q"], executedQty=o["z"], price=o.get("p","0"))
                 else:
                     self.orders.pop(order_id, None)
                 # Position and order events can arrive separately on a partial/full close.
