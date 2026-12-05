@@ -6,7 +6,6 @@ import secrets
 import subprocess
 import threading
 import time
-import webbrowser
 from decimal import Decimal as D, ROUND_FLOOR
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -841,32 +840,7 @@ def run_panel():
     token = secrets.token_urlsafe(32)
     page = Path(__file__).with_name("manual_trade.html").read_bytes()
 
-    windows_lock = threading.Lock()
-    windows = 0
-    exit_after = time.monotonic() + 90
-    stopping = threading.Event()
-
     class Handler(BaseHTTPRequestHandler):
-        def window_connection(self):
-            nonlocal windows, exit_after
-            with windows_lock:
-                windows += 1
-            try:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                while not stopping.is_set():
-                    self.wfile.write(b": window\n\n")
-                    self.wfile.flush()
-                    stopping.wait(2)
-            except OSError:
-                pass
-            finally:
-                with windows_lock:
-                    windows -= 1
-                    exit_after = time.monotonic() + 8
-
         def log_message(self, *args):
             pass
 
@@ -952,8 +926,6 @@ def run_panel():
                 if not 0 < length <= 4096:
                     raise ValueError("请求长度无效")
                 payload = json.loads(self.rfile.read(length))
-                if self.path == "/window":
-                    return self.window_connection()
                 if self.path == "/logs":
                     subprocess.run(["/usr/bin/open",str(error_log.DIRECTORY)],check=True,timeout=5)
                     data = {}
@@ -1025,27 +997,23 @@ def run_panel():
     host = f"127.0.0.1:{server.server_port}"
     origin = "http://" + host
     url = origin + "/#" + token
-    chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-    if chrome.exists():
-        subprocess.Popen([str(chrome), "--user-data-dir=" + str(STORE / "Browser"),
-                          "--no-first-run", "--no-default-browser-check",
-                          "--window-size=500,550", "--app=" + url],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    else:
-        webbrowser.open(url)
-    print("本机 SwiftTrade 窗口已打开。按 Ctrl+C 关闭服务。", flush=True)
-    try:
+    import webview
+    stopping = threading.Event()
+
+    def serve():
         server.timeout = 0.5
-        while True:
+        while not stopping.is_set():
             server.handle_request()
             READ_BACKOFF.flush_minutes()
-            with windows_lock:
-                if not windows and time.monotonic() >= exit_after:
-                    break
-    except KeyboardInterrupt:
-        pass
+
+    worker = threading.Thread(target=serve, name="SwiftTrade HTTP", daemon=True)
+    worker.start()
+    try:
+        webview.create_window("SwiftTrade", url, width=500, height=600, min_size=(400, 430))
+        webview.start(gui="cocoa", private_mode=True)
     finally:
         stopping.set()
+        worker.join()
         # Let an already submitted operation finish before closing its sockets.
         with writes:
             session.active[1].market.stopped.set()

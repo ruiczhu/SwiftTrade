@@ -270,10 +270,16 @@ kbd{float:none;font-family:inherit;font-size:10px;line-height:1.4;padding:0 3px;
 }
 /* Order strip and history use the same price ticket. */
 
-#orderStrip{display:flex;gap:5px;--ticket:clamp(76px,21vw,115px);align-items:stretch;min-height:42px}
+#orderStrip{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:4px 7px;--ticket:clamp(76px,21vw,115px);align-items:stretch;min-height:42px}
 #stack,#recent{display:flex;gap:4px;align-items:center;overflow-x:auto;scrollbar-width:thin}
-#stack{max-width:calc(100% - var(--ticket) - 10px);border-right:1px solid #858b99;padding-right:5px}
-#stack:empty,#lastProgress:empty{display:none}
+#orderStrip>small{align-self:center;font-size:10px}
+#stack,#recent{min-width:0;min-height:30px;padding:4px}
+#stack:empty::before{content:"暂无挂单";font-size:11px;color:var(--muted)}
+#stack .ticket{border-color:var(--tone,#79828c)}
+#stack .ticket.next{border-color:#fff;box-shadow:0 0 4px 1px var(--tone,#ccc),inset 0 0 0 1px var(--tone,#ccc)}
+.statusbar [data-health]::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:3px;background:var(--indicator,#838b99)}
+[data-health=good]{--indicator:#45d797}[data-health=wait]{--indicator:#ffc059}[data-health=bad]{--indicator:#ff5279}
+#lastProgress:empty{display:none}
 #recent{flex:1;color:var(--muted);font-size:11px}
 .ticket{
   position:relative;display:flex;flex-direction:column;justify-content:center;align-items:flex-start;
@@ -329,13 +335,13 @@ kbd{float:none;font-family:inherit;font-size:10px;line-height:1.4;padding:0 3px;
 </div>
 
 
-<section id="orderStrip" aria-label="挂单与最近订单"><div id="stack" aria-label="可撤挂单"></div><div id="recent" aria-label="最近结束的订单"></div></section>
+<section id="orderStrip" aria-label="挂单与最近订单"><small>挂单</small><div id="stack" aria-label="可撤挂单"></div><small>最近交易</small><div id="recent" aria-label="最近结束的订单"></div></section>
 <small id="lastProgress" role="status"></small>
 <footer id="result" role="status"></footer>
 </section></div>
 
 <section class="ledger"><header><h2>历史订单</h2><button id="hideCanceled">显示撤单</button><button id="sortOrders" aria-label="按完成时间排序，点击切换为价格排序"></button></header>
-<div class="groups"><b>多仓</b><b>空仓</b></div><div id="columns"></div></section></main><footer class="statusbar"><button id="logs" title="在 Finder 中打开错误日志文件夹">日志</button><small>v0.7.0-dev</small><span id="quoteState"></span><span id="connection"></span><span id="rateNotice" role="status"></span><span id="health" role="status"></span><button id="reload">刷新<kbd>R</kbd></button><button id="keys">密钥配置</button></footer>
+<div class="groups"><b>多仓</b><b>空仓</b></div><div id="columns"></div></section></main><footer class="statusbar"><button id="logs" title="在 Finder 中打开错误日志文件夹">日志</button><small>v0.7.1-dev</small><span id="quoteState"></span><span id="connection"></span><span id="rateNotice" role="status"></span><span id="health" role="status"></span><button id="reload">刷新<kbd>R</kbd></button><button id="keys">密钥配置</button></footer>
 <script>
 const el=id=>document.getElementById(id), qty=el('qty'), token=location.hash.slice(1)||sessionStorage.panelToken;
 if(token)sessionStorage.panelToken=token;
@@ -489,7 +495,8 @@ function showLights(b){
 }
 function bookView(b){
   showLights(b);
-  el('quoteState').textContent=b.bids?'行情 ● '+compactNumber(b.last||b.mark||b.bids[0]):'行情 · 等待';
+  el('quoteState').dataset.health=b.bids?'good':'wait';
+  el('quoteState').textContent=b.bids?'行情 '+compactNumber(b.last||b.mark||b.bids[0]):'行情 · 等待';
 }
 let actionNotice='';
 const receipts=new Map();
@@ -529,8 +536,9 @@ async function books(){
     el('lastProgress').textContent=b.orderUncertain?'最新委托待核对':actionNotice;
     ordersRevision=b.ordersRevision;liveCloses=rev===revision?b.closes:null;tradingReady=b.tradingReady;if(!lockPending&&lockRevision===lockRev)manualLocked=b.locked;
     if(rev===revision){detail=b.preview||null;stateAt=detail?Date.now():0}
-    el('connection').textContent=(activeProfile?(tradingReady?'交易 ●':'交易 · 重连'):'未启用账户')+' '+(b.pingMs==null?'—':b.pingMs+' ms')+(activeProfile?' · '+(b.privateReady&&b.closes?'账户 ●':'账户 · 核对中'):'');bookAt=b.bids?Date.now()-b.age:0;showWallet(b.wallet);bookView(b)}}
-  catch(e){localLinkLost=true;if(version===selection.version){if(!lockPending&&lockRevision===lockRev)manualLocked=null;bookAt=0;liveCloses=null;tradingReady=false;el('connection').textContent='本地连接中断';bookView({})}}
+    el('connection').dataset.health=!activeProfile?'idle':!tradingReady?'bad':!b.privateReady||!b.closes||b.pingMs==null||b.pingMs>300?'wait':'good';
+    el('connection').textContent=(activeProfile?(tradingReady?'交易已连':'交易 · 重连'):'未启用账户')+' '+(b.pingMs==null?'—':b.pingMs+' ms')+(activeProfile?' · '+(b.privateReady&&b.closes?'账户已连':'账户 · 核对中'):'');bookAt=b.bids?Date.now()-b.age:0;showWallet(b.wallet);bookView(b)}}
+  catch(e){localLinkLost=true;if(version===selection.version){if(!lockPending&&lockRevision===lockRev)manualLocked=null;bookAt=0;liveCloses=null;tradingReady=false;el('connection').dataset.health='bad';el('connection').textContent='本地连接中断';bookView({})}}
   render();setTimeout(books,100);
 }
 const match=el('match');
@@ -889,21 +897,6 @@ async function init(){
   catch(e){el('health').textContent=e.message;setTimeout(init,1200)}
 }
 document.addEventListener("visibilitychange",()=>{if(!document.hidden&&selection.symbol){refresh();updateHistory()}});
-let windowConnection;
-async function keepWindowOpen(){
-  const controller=new AbortController();
-  windowConnection=controller;
-  try{
-    const response=await fetch('/window',{method:'POST',headers:{'X-Panel':token},
-      body:'{}',signal:controller.signal});
-    if(!response.ok)return;
-    const stream=response.body.getReader();
-    while(!(await stream.read()).done){}
-  }catch(e){/* A reload or closed window releases its connection. */}
-  if(!controller.signal.aborted)setTimeout(keepWindowOpen,1000);
-}
-window.addEventListener('pagehide',()=>windowConnection?.abort());
-window.addEventListener('pageshow',keepWindowOpen);
 bookView({});render();init();setInterval(render,500);
 </script>
 </html>
