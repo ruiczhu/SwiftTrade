@@ -345,13 +345,23 @@ class Panel:
         changed = False
         if live:
             legs, orders, _ = live
-            baseline = {p["positionSide"]: p for p in state["positions"]}
+            old_positions = {p["positionSide"]: p for p in state["positions"]}
             positions = []
             for leg, (size, entry) in legs.items():
-                old = baseline.get(leg, {})
+                old = old_positions.get(leg, {})
                 changed |= D(size) != D(old.get("positionAmt", 0)) or D(entry) != D(old.get("entryPrice", 0))
                 if D(size):
-                    positions.append(dict(old, positionSide=leg, positionAmt=size, entryPrice=entry))
+                    position = dict(old, positionSide=leg, positionAmt=size, entryPrice=entry)
+                    if state["isolated"] and D(size) != D(old.get("positionAmt", 0)):
+                        # Retain allocated margin on the surviving quantity and add initial margin on fills.
+                        before, after = abs(D(old.get("positionAmt", 0))), abs(D(size))
+                        wallet = D(old.get("isolatedWallet", 0))
+                        if after < before:
+                            wallet *= after / before
+                        else:
+                            wallet += (after * D(entry) - before * D(old.get("entryPrice", 0))) / state["lev"]
+                        position["isolatedWallet"] = max(D(0), wallet)
+                    positions.append(position)
             if book and book.get("bids"):
                 mark = D(book.get("mark") or book["bids"][0])
                 baseline_mark = next((D(p["markPrice"]) for p in state["positions"]
@@ -371,6 +381,10 @@ class Panel:
                 if not state["isolated"]:
                     free_delta += pnl_delta
                 state = dict(state, available=max(D(0), state["available"] + free_delta))
+                if not state["isolated"] and "crossEquity" in state:
+                    state["crossEquity"] += cash_delta + pnl_delta
+                    for position in positions:
+                        position["markPrice"] = mark
                 if "wallet" in state:
                     wallet = state["wallet"]
                     state["wallet"] = dict(wallet, balance=str(D(wallet["balance"]) + cash_delta),
@@ -680,10 +694,10 @@ class Panel:
         if force or state is None or time.monotonic() - self.updated >= 60:
             state = self.refresh()
         book = self.book()
-        state, changed = self.streamed_state(state, book)
-        return self.preview(state, book, value, mode, changed)
+        state, _ = self.streamed_state(state, book)
+        return self.preview(state, book, value, mode)
 
-    def preview(self, state, book, value, mode, risk_pending=False):
+    def preview(self, state, book, value, mode):
         qty = amount(value) if value else None
         details = {}
         for key in ACTIONS:
@@ -699,17 +713,17 @@ class Panel:
             entry = D(position["entryPrice"]) if position else D(0)
             if held:
                 item["cost"] = format(entry, "f")
-                reference = position.get("liquidationPrice")
-                if not risk_pending and reference and D(reference) > 0:
-                    item["currentLiq"] = reference
+                if key in "as":
+                    mark = D(book.get("mark") or price)
+                    item["currentLiq"] = liquidation(state, ACTIONS[key][1], D(0), mark)
             if key in "as" and qty and maximum > 0:
                 item["after"] = "已清仓" if min(qty, maximum) == held else item["cost"]
             if key in "qw" and qty:
                 if qty <= maximum:
                     projected = (entry * held + price * qty) / (held + qty)
                     item["after"] = format(projected.quantize(state["tick"].normalize()), "f")
-                item["liq"] = "待核对保证金" if risk_pending else (liquidation(dict(state, fee=state["taker"]) if mode.startswith("OPPONENT") else state, ACTIONS[key][1], qty, price)
-                               if qty <= maximum else "超出可开量")
+                    risk = dict(state, fee=state["taker"]) if mode.startswith("OPPONENT") else state
+                    item["liq"] = liquidation(risk, ACTIONS[key][1], qty, price)
             details[key] = item
         return dict(details=details, step=str(state["step"]), book=book,
                     maxLev=max(int(t["initialLeverage"]) for t in state["tiers"]),
@@ -977,9 +991,9 @@ def run_panel():
                         levels = 5 if mode.endswith("_5") else 1
                         if (state
                                 and min(len(data.get(side, [])) for side in ("asks", "bids")) >= levels):
-                            projected, changed = panel.streamed_state(state, data)
+                            projected, _ = panel.streamed_state(state, data)
                             data["wallet"] = projected.get("wallet", panel.wallet)
-                            data["preview"] = panel.preview(projected, data, payload.get("qty"), mode, changed)["details"]
+                            data["preview"] = panel.preview(projected, data, payload.get("qty"), mode)["details"]
                 else:
                     return self.reply(404, {})
             except ExchangeError as exc:
