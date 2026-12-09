@@ -24,7 +24,7 @@ ACTIONS = {"q": ("BUY", "LONG"), "w": ("SELL", "SHORT"),
 PREFIX = "manual-"
 
 # priceMatch, resting/crossing fee and depth refer to the same selection.
-MODES = {"QUEUE": "同向 1", "QUEUE_5": "同向 5", "OPPONENT": "对手 1", "OPPONENT_5": "对手 5"}
+MODES = {"QUEUE": "同向 1", "QUEUE_5": "同向 5", "OPPONENT": "对手 1", "OPPONENT_5": "对手 5", "MARKET": "市价"}
 
 
 class ManualExchange(Binance):
@@ -293,7 +293,7 @@ class Panel:
         side, leg = ACTIONS[key]
         if mode not in MODES:
             raise ValueError("无效挂价方式")
-        opponent = mode.startswith("OPPONENT")
+        opponent = mode.startswith("OPPONENT") or mode == "MARKET"
         levels = book["bids" if (side == "BUY") != opponent else "asks"]
         index = 4 if mode.endswith("_5") else 0
         if len(levels) <= index:
@@ -506,8 +506,11 @@ class Panel:
                 raise ValueError("无效操作")
             if mode not in MODES:
                 raise ValueError("无效挂价方式")
-            if market and key not in ("a","s"):
-                raise ValueError("市价操作仅支持平仓")
+            if market and key in "qw" and mode != "MARKET":
+                raise ValueError("开仓市价单必须选用市价策略")
+            market = market or mode == "MARKET"
+            if market:
+                mode = "MARKET"
             qty = amount(value)
             if self.unknown:
                 raise ValueError("上一笔回执未知，正在后台核对")
@@ -516,7 +519,7 @@ class Panel:
                 raise ValueError("合约与账户数据准备中")
             closes = self.close_details() if key in "as" and not market else None
             baseline = state
-            if market:
+            if market and key in "as":
                 state, _ = self.streamed_state(state)
                 side, leg = ACTIONS[key]
                 held = sum(abs(D(p["positionAmt"])) for p in state["positions"] if p["positionSide"]==leg)
@@ -707,7 +710,8 @@ class Panel:
             if qty and not qty % state["step"]:
                 candidate = min(qty, maximum) if key in "as" else qty
                 if state["minimum"] <= candidate <= maximum and (key in "as" or candidate * price >= state["minNotional"]):
-                    executable = candidate
+                    if mode != "MARKET" or (not candidate % state["marketStep"] and state["marketMinimum"] <= candidate <= state["marketMaximum"]):
+                        executable = candidate
             item["executable"] = format(executable, "f")
             position = next((p for p in state["positions"] if p["positionSide"] == ACTIONS[key][1]), None)
             entry = D(position["entryPrice"]) if position else D(0)
@@ -722,7 +726,7 @@ class Panel:
                 if qty <= maximum:
                     projected = (entry * held + price * qty) / (held + qty)
                     item["after"] = format(projected.quantize(state["tick"].normalize()), "f")
-                    risk = dict(state, fee=state["taker"]) if mode.startswith("OPPONENT") else state
+                    risk = dict(state, fee=state["taker"]) if mode.startswith("OPPONENT") or mode == "MARKET" else state
                     item["liq"] = liquidation(risk, ACTIONS[key][1], qty, price)
             details[key] = item
         return dict(details=details, step=str(state["step"]), book=book,
@@ -940,7 +944,15 @@ def run_panel():
                 if not 0 < length <= 4096:
                     raise ValueError("请求长度无效")
                 payload = json.loads(self.rfile.read(length))
-                if self.path == "/logs":
+                if self.path == "/log-tail":
+                    path = error_log.DIRECTORY / "errors.log"
+                    lines = []
+                    if path.exists():
+                        with path.open("rb") as stream:
+                            stream.seek(max(0, path.stat().st_size - 16000))
+                            lines = stream.read().decode("utf-8", "replace").splitlines()[-80:]
+                    data = dict(lines=lines)
+                elif self.path == "/logs":
                     subprocess.run(["/usr/bin/open",str(error_log.DIRECTORY)],check=True,timeout=5)
                     data = {}
                 elif self.path == "/contracts":
@@ -1023,7 +1035,7 @@ def run_panel():
     worker = threading.Thread(target=serve, name="SwiftTrade HTTP", daemon=True)
     worker.start()
     try:
-        webview.create_window("SwiftTrade", url, width=500, height=600, min_size=(400, 430))
+        webview.create_window("SwiftTrade", url, width=780, height=820, min_size=(400, 430))
         webview.start(gui="cocoa", private_mode=True)
     finally:
         stopping.set()

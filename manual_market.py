@@ -20,6 +20,7 @@ class Market:
         self.lock = threading.Lock()
         self.values = {}
         self.issues = {}
+        self.pings = {}
         self.samples = deque(maxlen=121)
         self.flow = {}
 
@@ -78,6 +79,9 @@ class Market:
                         delay = 2
                         if event["s"] != self.symbol:
                             continue
+                        if ws.latency:
+                            with self.lock:
+                                self.pings[source] = round(ws.latency * 1000)
                         kind = event["e"]
                         if kind == "depthUpdate":
                             self.depth(event["T"], event["b"], event["a"], "WS")
@@ -91,6 +95,7 @@ class Market:
             except Exception as exc:
                 with self.lock:
                     error_log.record(source,exc)
+                    self.pings.pop(source, None)
                     self.issues[source] = diagnostic(exc)
                     self.flow.clear()
                     self.samples.clear()
@@ -102,7 +107,7 @@ class Market:
         now = self.api.now()
         with self.lock:
             values = self.values.copy()
-            data = {"issues": self.issues.copy()}
+            data = {"issues": self.issues.copy(), "marketPing": max(self.pings.values()) if len(self.pings) == 2 else None}
         for key, (stamp, value, source) in values.items():
             age = now - stamp
             if key == "last":
