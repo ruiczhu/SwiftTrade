@@ -454,16 +454,35 @@ html[data-menu-keyboard] #optionMenu button:focus-visible{outline:1px solid var(
 .grid .order-label::before,#orderStrip .ticket::before,.orderColumn .ticket::before{width:var(--marker-size);height:calc(5 * var(--marker-size));border-radius:999px;background:var(--marker-color,#727987)}
 .grid .close-action .order-label::before,#orderStrip .ticket.closing-order::before,.orderColumn .ticket.closing-order::before{height:var(--marker-size);border-radius:50%;background:var(--marker-color);box-shadow:0 calc(-2 * var(--marker-size)) var(--marker-color),0 calc(2 * var(--marker-size)) var(--marker-color)}
 .ticket.neutral{--marker-color:#727987}
- .toolbar{flex-wrap:wrap}
-.toolbar label.protect-input{height:28px;box-sizing:border-box;border-radius:4px;padding:0 4px}
-.toolbar label.protect-input input{width:4ch;min-width:0;text-align:right;font-variant-numeric:tabular-nums}
-.toolbar label.protect-input:focus-within{border-color:#00c8b3}
-.toolbar label.protect-input input:focus{outline:none;box-shadow:none}
-.reverse-card{--action-center:27px;position:relative;min-width:0;display:grid}
-#tradeArea .grid .reverse{position:absolute;right:40px;top:calc(var(--action-center) + 1px);transform:translateY(-50%);display:flex;align-items:center;gap:3px;padding:2px 4px;height:23px;min-height:0;font-size:11px;color:#f0b90b;background:#1e2329;border:1px solid rgba(240,185,11,.35)}
-#tradeArea .grid .reverse-card .close-action>kbd{top:var(--action-center);transform:translateY(-50%)}
-#tradeArea .grid .reverse kbd{position:static;font-size:10px}
-#tradeArea .grid .reverse:disabled{opacity:.35}
+.toolbar{display:grid;grid-template-columns:minmax(0,1fr);gap:6px}
+.trade-params,.toolbar .trade-tools{display:flex;align-items:center;gap:5px;min-width:0}
+.toolbar .trade-tools{margin:0;padding-top:6px;border-top:1px solid var(--line)}
+.toolbar label{height:28px}
+.toolbar label:focus-within{border-color:var(--long)}
+.toolbar label input:focus{outline:none;box-shadow:none}
+.toolbar label.protect-input{padding:0 5px;gap:2px}
+.toolbar label.protect-input input{width:6ch;min-width:0;height:24px;padding:0;text-align:right;background:transparent;font:600 12px ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.toolbar .reverse{color:#f0b90b}
+.toolbar .reverse:disabled{opacity:.35}
+.trade-params>label,.trade-params>button,.toolbar .trade-tools>button,.toolbar #cancel{flex:1 0 auto}
+.toolbar .trade-params input{flex:1 1 0;min-width:0}
+.trade-params>label{flex-basis:8em}
+.trade-params>label.protect-input{flex-basis:7.5em}
+.trade-params>#quoteState{flex:none}
+.toolbar #manualLock{margin-left:0}
+@media(max-width:560px){
+  .toolbar{padding:5px}
+  .trade-params,.toolbar .trade-tools{gap:3px}
+  .trade-params label,.trade-params button,.trade-tools button{padding-inline:3px}
+  .toolbar label.protect-input{padding:0 2px}
+  .trade-params>label{flex-basis:6.5em}
+  .trade-params>label.protect-input{flex-basis:6.5em}
+  .toolbar #manualLock{min-width:0}
+  .toolbar .trade-tools button{gap:2px}
+  #tradeArea .trade-tools kbd{padding-inline:2px}
+  .trade-params,.toolbar .trade-tools{overflow-x:auto;scrollbar-width:thin}
+  .trade-params>*,.trade-tools>*{flex-shrink:0}
+}
 #stack{height:42px;box-sizing:border-box}
 #stack .ticket{max-height:38px}
 
@@ -483,10 +502,10 @@ html[data-menu-keyboard] #optionMenu button:focus-visible{outline:1px solid var(
 <button id="saveProfile">保存</button> <button type="button" id="cancelAdd">取消</button></form><p id="profileMessage" role="status"></p></dialog>
 
 
-<div class="layout"><section id="tradeArea"><div class="toolbar"><strong id="quoteState">—</strong><label>数量 <input id="qty" autocomplete="off" inputmode="decimal" placeholder="回车锁定"></label><select id="match" aria-label="委托挂价方式"><option value="QUEUE">同向 1</option><option value="QUEUE_5">同向 5</option><option value="OPPONENT">对手 1</option><option value="OPPONENT_5">对手 5</option><option value="MARKET">市价</option></select><select id="leverage" aria-label="合约杠杆"><option value="">杠杆</option><option value="1">1×</option><option value="5">5×</option><option value="10">10×</option><option value="15">15×</option><option value="20">20×</option></select><label class="protect-input">止盈<input id="tp" type="text" inputmode="decimal" aria-label="止盈百分比" placeholder="%"></label><label class="protect-input">止损<input id="sl" type="text" inputmode="decimal" aria-label="止损百分比" placeholder="%"></label><div class="trade-tools"><button id="reload">刷新<kbd>R</kbd></button><button id="cancel" class="cancel">撤单 <span id="cancelCount">0</span><kbd>Space</kbd></button><button id="flatten">双向全平</button><button id="manualLock" aria-pressed="false"><span>锁定</span><kbd>L</kbd></button></div></div><small id="hint" hidden></small><span id="unit" hidden></span>
+<div class="layout"><section id="tradeArea"><div class="toolbar"><div class="trade-params"><strong id="quoteState">—</strong><label>数量 <input id="qty" autocomplete="off" inputmode="decimal" placeholder="回车锁定"></label><select id="match" aria-label="委托挂价方式"><option value="QUEUE">同向 1</option><option value="QUEUE_5">同向 5</option><option value="OPPONENT">对手 1</option><option value="OPPONENT_5">对手 5</option><option value="MARKET">市价</option></select><select id="leverage" aria-label="合约杠杆"><option value="">杠杆</option><option value="1">1×</option><option value="5">5×</option><option value="10">10×</option><option value="15">15×</option><option value="20">20×</option></select><label class="protect-input">止盈<input id="tp" type="text" inputmode="decimal" aria-label="止盈百分比" ><span aria-hidden="true">%</span></label><label class="protect-input">止损<input id="sl" type="text" inputmode="decimal" aria-label="止损百分比" ><span aria-hidden="true">%</span></label></div><div class="trade-tools"><button id="reload">刷新<kbd>R</kbd></button><button id="cancel" class="cancel">撤单 <span id="cancelCount">0</span><kbd>Space</kbd></button><button class="reverse" id="o" disabled>反多 <kbd>O</kbd></button><button class="reverse" id="p" disabled>反空 <kbd>P</kbd></button><button id="flatten">双向全平</button><button id="manualLock" aria-pressed="false"><span>锁定</span><kbd>L</kbd></button></div></div><small id="hint" hidden></small><span id="unit" hidden></span>
 <div class="grid">
 <button id="q" disabled><strong class="order-label">开多</strong><b class="trade-amount" aria-label="执行量">—</b><kbd>Q</kbd><span></span></button><button class="short" id="w" disabled><strong class="order-label">开空</strong><b class="trade-amount" aria-label="执行量">—</b><kbd>W</kbd><span></span></button>
-<div class="reverse-card"><button class="close-action" id="a" disabled><strong class="order-label">平多</strong><b class="trade-amount" aria-label="执行量">—</b><kbd>A</kbd><span></span></button><button class="reverse" id="o" disabled>反多 <kbd>O</kbd></button></div><div class="reverse-card"><button class="short close-action" id="s" disabled><strong class="order-label">平空</strong><b class="trade-amount" aria-label="执行量">—</b><kbd>S</kbd><span></span></button><button class="reverse" id="p" disabled>反空 <kbd>P</kbd></button></div>
+<button class="close-action" id="a" disabled><strong class="order-label">平多</strong><b class="trade-amount" aria-label="执行量">—</b><kbd>A</kbd><span></span></button><button class="short close-action" id="s" disabled><strong class="order-label">平空</strong><b class="trade-amount" aria-label="执行量">—</b><kbd>S</kbd><span></span></button>
 </div>
 
 
