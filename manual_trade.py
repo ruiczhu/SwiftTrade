@@ -6,6 +6,7 @@ import secrets
 import subprocess
 import threading
 import time
+from contextlib import nullcontext
 from decimal import Decimal as D, ROUND_FLOOR
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,6 +15,7 @@ from uuid import uuid4
 import error_log
 from exchange import READ_BACKOFF, Binance, ExchangeError, diagnostic
 from manual_market import Market
+from protection import Protection, rates
 from profiles import Profiles, STORE
 from trade_socket import TradeSocket, UserStream, LivePositions
 
@@ -35,6 +37,7 @@ class ManualExchange(Binance):
         self.config_at = 0
         self.trading = TradeSocket(self)
         self.account_socket = TradeSocket(self, "账户查询")
+        self.protection = Protection(self) if self.key else None
 
     catalog_guard = threading.Lock()
     catalog_snapshot = None
@@ -149,6 +152,7 @@ class Panel:
     def __init__(self, api, symbol=SYMBOL, base="SOXL", margin="USDT"):
         self.symbol, self.base, self.margin = symbol, base, margin
         self.api = api
+        self.protection = vars(api).get("protection")
         self.lock = threading.Lock()
         self.state = None
         self.close_reservations = {}
@@ -159,6 +163,7 @@ class Panel:
         self.orders_checked_at = 0
         self.orders_revision = 0
         self.orders_lock = threading.Lock()
+        self.order_updates = threading.Condition(self.orders_lock)
         self.history_lock = threading.Lock()
         self.order_cache = {}
         self.last_order = None
@@ -305,7 +310,7 @@ class Panel:
         orders = [o for o in state["orders"] if o["positionSide"] == leg and o["side"] == side]
         pending = sum(D(o["origQty"]) - D(o["executedQty"]) for o in orders)
         if key in "as":
-            limit = held - pending
+            limit = held - pending + self.protected_pending(state,leg)
         else:
             cash = state["available"] / (price * (1 / state["lev"] + fee))
             limit = min(cash, state["cap"] / price - held - pending)
@@ -394,6 +399,10 @@ class Panel:
         self.projected_cache = (baseline, inputs, result)
         return result
 
+    def protected_pending(self,state,leg):
+        return sum((D(o["origQty"])-D(o["executedQty"]) for o in state["orders"]
+                    if o.get("clientOrderId","").startswith("protect-") and o["positionSide"]==leg),D(0))
+
     def close_details(self, value=None):
         snapshot = self.live.snapshot()
         state = self.state
@@ -405,7 +414,7 @@ class Panel:
             side, leg = ACTIONS[key]
             held = abs(D(legs.get(leg,("0","0"))[0]))
             pending = sum(D(o["origQty"])-D(o["executedQty"]) for o in orders
-                          if o["side"]==side and o["positionSide"]==leg)
+                          if o["side"]==side and o["positionSide"]==leg and not o.get("clientOrderId","").startswith("protect-"))
             maximum = max(D(0),min(state["maximum"],held-pending))
             details[key] = dict(held=str(held), maximum=str(maximum),
                                 cost=legs[leg][1] if held else None)
@@ -420,8 +429,6 @@ class Panel:
         def positions():
             return [p for p in self.api.account_socket.request("v2/account.position",dict(symbol=symbol))
                     if D(p["positionAmt"])]
-        def opening(order):
-            return (order["side"],order["positionSide"]) in (("BUY","LONG"),("SELL","SHORT"))
         def ordinary():
             return self.private("/fapi/v1/openOrders",symbol=symbol)
         with self.lock:
@@ -429,11 +436,7 @@ class Panel:
             if self.unknown:
                 raise ValueError("有待核对委托，请先核实")
             try:
-                for o in self.private("/fapi/v1/openAlgoOrders",symbol=symbol):
-                    if opening(o):
-                        self.api._request("/fapi/v1/algoOrder",dict(algoId=o["algoId"]),method="DELETE",signed=True)
-                for o in ordinary():
-                    self.api.cancel(symbol,o["clientOrderId"])
+                self.cancel_all()
                 errors = []
                 for p in positions():
                     leg = p["positionSide"]
@@ -453,31 +456,178 @@ class Panel:
                 remaining = positions()
                 if remaining or errors:
                     return "退出待核对 · "+ " / ".join([p["positionSide"]+" "+p["positionAmt"] for p in remaining]+errors)
-                if ordinary() or any(opening(o) for o in self.private("/fapi/v1/openAlgoOrders",symbol=symbol)):
+                if ordinary() or self.private("/fapi/v1/openAlgoOrders",symbol=symbol):
                     return "退出待核对 · 仍有挂单"
                 return "已全平"
             finally:
                 self.live.invalidate()
                 self.last_action = time.monotonic()
 
-    def trade(self, key, value, mode="QUEUE", market=False, order_id=None):
+    def cancel_all(self):
+        guard = self.protection.lock if self.protection else nullcontext()
+        with guard:
+            try:
+                for path in ("allOpenOrders", "algoOpenOrders"):
+                    self.api._request("/fapi/v1/"+path, dict(symbol=self.symbol), method="DELETE", signed=True)
+                if self.protection:
+                    for cid,g in list(self.protection.groups.items()):
+                        if g["symbol"]==self.symbol:
+                            self.protection.discard(cid)
+            finally:
+                self.live.invalidate()
+                self.history_sync.set()
+        return "已全撤 · "+self.symbol
+
+    def reversal_receipt(self, client, initial=None):
+        if initial and initial.get("status") not in (None,"NEW","PARTIALLY_FILLED"):
+            return initial
+        def terminal():
+            for _,row in self.order_cache.values():
+                if row.get("client")==client and row["status"] not in ("NEW","PARTIALLY_FILLED"):
+                    return dict(status=row["status"],executedQty=row["filled"],avgPrice=row["average"],
+                                orderId=row["id"],updateTime=row["updated"])
+        with self.order_updates:
+            receipt=self.order_updates.wait_for(terminal,timeout=2)
+        if not receipt:
+            receipt=self.private("/fapi/v1/order",symbol=self.symbol,origClientOrderId=client)
+        if receipt.get("status") in (None,"NEW","PARTIALLY_FILLED"):
+            raise ValueError("反手成交结果待核对")
+        return receipt
+
+    def reverse(self, key, percentages):
+        close, opening = ("a","w") if key=="o" else ("s","q")
+        side,leg=ACTIONS[close]
+        symbol=self.symbol
+        if self.unknown or not self.state:
+            raise ValueError("等待账户核对")
+        # A new position query also fences repeated keypresses after a completed reversal.
+        def held():
+            rows=self.private("/fapi/v3/positionRisk",symbol=symbol)
+            return sum(abs(D(r["positionAmt"])) for r in rows if r["positionSide"]==leg)
+        live=self.live.snapshot()
+        initial=abs(D(live[0].get(leg,("0",))[0])) if live else held()
+        if not initial:
+            return "无可反手持仓"
+        ordinary=list(live[1]) if live else self.private("/fapi/v1/openOrders",symbol=symbol)
+        reserved=sum(D(o["origQty"])-D(o["executedQty"]) for o in ordinary
+                     if (o["side"],o["positionSide"])==(side,leg) and not o.get("clientOrderId","").startswith("protect-"))
+        available=max(D(0),initial-reserved)
+        if not available:
+            return "无可反手持仓"
+        for path,algo in (("openOrders",False),("openAlgoOrders",True)):
+            for order in (self.private("/fapi/v1/"+path,symbol=symbol) if algo else ordinary):
+                if (order["side"],order["positionSide"])!=(side,leg) or (order.get("clientAlgoId") or order.get("clientOrderId","")).startswith("protect-"):
+                    continue
+                if algo:
+                    self.api._request("/fapi/v1/algoOrder",dict(algoId=order["algoId"]),method="DELETE",signed=True)
+                else:
+                    self.api.cancel(symbol,order["clientOrderId"])
+        if self.protection:
+            self.protection.resize(symbol,leg)
+        n=min(available,held())
+        if not n:
+            return "无可反手持仓"
+        state=self.state
+        step=state["marketStep"]
+        if n%step or not state["marketMinimum"]<=n<=state["marketMaximum"]:
+            raise ValueError("持仓数量不符合市价委托限制")
+        def send(action,size):
+            cid=PREFIX+uuid4().hex[:26]
+            side,leg=ACTIONS[action]
+            if action==opening and self.protection:
+                self.protection.register(cid,symbol,leg,state["tick"],percentages)
+            try:
+                receipt=self.api.write("POST",dict(symbol=symbol,side=side,positionSide=leg,type="MARKET",
+                    quantity=format(size,"f"),newClientOrderId=cid,newOrderRespType="RESULT"))
+            except ValueError:
+                if self.protection:
+                    self.protection.discard(cid)
+                    self.protection.settle_close(cid,D(0))
+                raise
+            except (ConnectionError,ExchangeError) as exc:
+                if isinstance(exc,ConnectionError) or exc.status>=500 or exc.code in (-1006,-1007):
+                    self.unknown=cid
+                    receipt=None
+                else:
+                    if self.protection:
+                        self.protection.discard(cid)
+                        self.protection.settle_close(cid,D(0))
+                    raise
+            self.unknown=cid
+            receipt=self.reversal_receipt(cid,receipt)
+            self.unknown=None
+            if self.protection and receipt.get("status")=="FILLED":
+                self.protection.queue.put(dict(e="ORDER_TRADE_UPDATE",T=receipt.get("updateTime",int(time.time()*1000)),
+                                               o=dict(c=cid,X="FILLED",z=receipt["executedQty"],ap=receipt.get("avgPrice"),i=receipt["orderId"])))
+            return receipt
+        try:
+            closed=send(close,n)
+            if closed.get("status")!="FILLED" or D(closed["executedQty"])!=n:
+                raise ValueError("平仓未完整成交，请核对持仓")
+            try:
+                opened=send(opening,n)
+            except ExchangeError as exc:
+                if exc.code!=-2019:
+                    raise
+                self.live.invalidate()
+                state=self.refresh()
+                book=self.book()
+                discounted=dict(state,available=state["available"]*D(".95"))
+                price,_,maximum=self.metrics(discounted,book,opening,"MARKET")
+                reduced=min(n,maximum,state["marketMaximum"])//step*step
+                if reduced<state["marketMinimum"] or reduced<=0 or reduced*price<state["minNotional"]:
+                    raise ValueError("旧仓已平，剩余保证金不足最小开仓量") from None
+                error_log.logger.info("反手保证金不足，调整数量 %s → %s",n,reduced)
+                opened=send(opening,reduced)
+                n=reduced
+            if opened.get("status")!="FILLED":
+                return f"旧仓已平 · 反向委托 {n} 待核对"
+            return f"已反手 · {n}"
+        finally:
+            self.live.invalidate()
+            self.history_sync.set()
+
+    def trade(self, key, value, mode="QUEUE", market=False, order_id=None, tp=None, sl=None, group=None):
         start = time.monotonic_ns()
         if not self.lock.acquire(False):
             raise ValueError("上一操作处理中")
         try:
+            percentages=rates(tp,sl) if key in ("q","w","o","p") else ("0","0")
+            if key in ("q","p") and D(percentages[1])>=100 or key in ("w","o") and D(percentages[0])>=100:
+                raise ValueError("保护百分比对应的委托价格必须大于零")
+            if any(map(D,percentages)) and not self.live.connected:
+                raise ValueError("等待账户推送连接后再提交受保护的开仓单")
+            if key in ("o","p"):
+                return self.reverse(key,percentages)
+            if key=="cancelAll":
+                return self.cancel_all()
             if key == "cancel":
+                if group and self.protection:
+                    self.protection.cancel_group(group,self.symbol)
+                    return "已撤销保护组"
                 live = self.live.snapshot()
                 orders = list(live[1]) if live else list((self.state or {}).get("orders", []))
-                by_id = {str(o["orderId"]):o for o in orders if order_id is not None or o.get("clientOrderId","").startswith(PREFIX)}
+                by_id = {str(o["orderId"]):o for o in orders}
                 with self.orders_lock:
                     for oid,(_,row) in self.order_cache.items():
                         if row["status"] not in ("NEW","PARTIALLY_FILLED"):
                             by_id.pop(oid,None)
-                        elif order_id is not None or row.get("client","").startswith(PREFIX):
+                        else:
                             side,leg = next((pair for key,pair in ACTIONS.items()
                                              if {"q":"开多","w":"开空","a":"平多","s":"平空"}[key]==row["direction"]),("",""))
-                            by_id[oid] = dict(orderId=oid,clientOrderId=row["client"],side=side,positionSide=leg,
+                            by_id[oid] = dict(orderId=oid,time=row["time"],clientOrderId=row["client"],side=side,positionSide=leg,
                                               origQty=row["quantity"],executedQty=row["filled"])
+                protected=self.protection.rows(self.symbol) if self.protection else []
+                protected_by_id={r["id"]:r for r in protected}
+                if order_id is None and protected:
+                    ordinary=[o for oid,o in by_id.items() if oid not in protected_by_id]
+                    if not ordinary:
+                        order_id=max(protected,key=lambda r:r["time"])["id"]
+                    else:
+                        order_id=max(ordinary,key=lambda o:(o.get("time",0),int(o["orderId"])))["orderId"]
+                if str(order_id) in protected_by_id:
+                    self.protection.cancel_group(protected_by_id[str(order_id)]["group"],self.symbol)
+                    return "已撤销保护组"
                 if order_id is not None:
                     order = by_id.get(str(order_id))
                     if order is None:
@@ -485,8 +635,8 @@ class Panel:
                     receipt = self.api.write("DELETE", dict(symbol=self.symbol, orderId=int(order_id)))
                 else:
                     if not by_id:
-                        raise ValueError("没有本工具可撤的挂单")
-                    order = max(by_id.values(), key=lambda o: int(o["orderId"]))
+                        raise ValueError("没有可撤挂单")
+                    order = max(by_id.values(), key=lambda o: (o.get("time",0), int(o["orderId"])))
                     receipt = self.api.cancel(self.symbol, order["clientOrderId"])
                 if isinstance(receipt,dict) and receipt.get("status")=="CANCELED":
                     oid = str(order["orderId"])
@@ -524,7 +674,7 @@ class Panel:
                 side, leg = ACTIONS[key]
                 held = sum(abs(D(p["positionAmt"])) for p in state["positions"] if p["positionSide"]==leg)
                 pending = sum(D(o["origQty"])-D(o["executedQty"]) for o in state["orders"]
-                              if o["positionSide"]==leg and o["side"]==side)
+                              if o["positionSide"]==leg and o["side"]==side and not o.get("clientOrderId","").startswith("protect-"))
                 maximum = max(D(0),held-pending)
             elif closes is not None:
                 maximum = D(closes[key]["maximum"])
@@ -550,6 +700,14 @@ class Panel:
                     raise ValueError("数量不符合合约市价委托限制")
             side, leg = ACTIONS[key]
             cid = PREFIX + uuid4().hex[:26]
+            if self.protection and key in "qw":
+                self.protection.register(cid,self.symbol,leg,state["tick"],percentages)
+            if self.protection and key in "as":
+                try:
+                    self.protection.reserve_close(self.symbol,leg,qty,cid)
+                except Exception:
+                    self.protection.settle_close(cid,D(0))
+                    raise
             try:
                 params = dict(symbol=self.symbol,side=side,positionSide=leg,quantity=format(qty,"f"),
                               newClientOrderId=cid,newOrderRespType="ACK")
@@ -558,11 +716,19 @@ class Panel:
                 else:
                     params.update(type="LIMIT",timeInForce="GTX" if mode.startswith("QUEUE") else "GTC",priceMatch=mode)
                 result = self.api.write("POST",params)
+            except ValueError:
+                if self.protection:
+                    self.protection.discard(cid)
+                    self.protection.settle_close(cid,D(0))
+                raise
             except (ConnectionError, ExchangeError) as exc:
                 if isinstance(exc, ConnectionError) or exc.status >= 500 or exc.code in (-1006, -1007):
                     self.live.invalidate()
                     self.unknown = cid
                     raise ValueError(f"委托状态待核对 {cid}，请查看币安订单记录") from None
+                if self.protection:
+                    self.protection.discard(cid)
+                    self.protection.settle_close(cid,D(0))
                 raise
             self.latest_ack = int(result["orderId"])
             self.live.accepted(self.latest_ack,cid,leg,side,qty)
@@ -611,6 +777,7 @@ class Panel:
             raw["_firstFill"] = raw["time"]
         with self.orders_lock:
             self.record_order(raw, event["T"])
+            self.order_updates.notify_all()
             if self.unknown and raw["clientOrderId"]==self.unknown:
                 self.unknown = None
 
@@ -681,10 +848,21 @@ class Panel:
                 rows = sorted((row for _, row in self.order_cache.values()),
                               key=lambda r: (r["time"], int(r["id"])), reverse=True)
             working = ("NEW", "PARTIALLY_FILLED")
-            return dict(open=[r for r in rows if r["status"] in working],
+            protected=self.protection.rows(self.symbol) if self.protection else []
+            lookup={r["id"]:r for r in protected}
+            ordinary=[]
+            for r in rows:
+                if r["status"] in working:
+                    if r["id"] in lookup:
+                        lookup[r["id"]]["filled"]=r["filled"]
+                    else:
+                        ordinary.append(r)
+            return dict(open=ordinary+sorted(protected,key=lambda r:r["time"],reverse=True),
                         history=[r for r in rows if r["status"] not in working][:20], warning=self.history_warning)
 
     def overview(self, value, mode="QUEUE", force=False):
+        if force and self.protection and self.protection.groups:
+            self.protection.queue.put(None)
         cid = self.unknown
         if cid:
             previous = self.private("/fapi/v1/order", symbol=self.symbol, origClientOrderId=cid)
@@ -752,6 +930,8 @@ class ContractSession:
             self.connected = connected
             self.active[1].live.connection(connected)
             if connected:
+                if self.active[1].protection:
+                    self.active[1].protection.queue.put(None)
                 panel = self.active[1]
                 with panel.orders_lock:
                     panel.history_sync.set()
@@ -760,6 +940,8 @@ class ContractSession:
     def event(self, event):
         with self.stream_lock:
             panel = self.active[1]
+            if panel.protection and panel.protection.groups:
+                panel.protection.queue.put(event)
             if event.get("e") == "ACCOUNT_CONFIG_UPDATE":
                 with self.api.config_lock:
                     self.api.config = None
@@ -814,7 +996,7 @@ class ContractSession:
             if path == "/leverage":
                 return dict(message=panel.change_leverage(payload.get("value")))
             before = panel.latest_ack
-            message = panel.trade(payload["key"],payload.get("qty"),payload.get("mode","QUEUE"),market=payload.get("market") is True, order_id=payload.get("orderId"))
+            message = panel.trade(payload["key"],payload.get("qty"),payload.get("mode","QUEUE"),market=payload.get("market") is True, order_id=payload.get("orderId"), tp=payload.get("tp"),sl=payload.get("sl"),group=payload.get("group"))
             return dict(message=message, orderId=str(panel.latest_ack) if panel.latest_ack != before else None)
         finally:
             self.operations.release()
@@ -913,6 +1095,8 @@ def run_panel():
                     profiles.delete(name)
                     pending_by_account.pop(name, None)
                 elif action == "use" and name != profiles.active():
+                    if panel.protection and panel.protection.groups:
+                        raise ValueError("当前账户有自动保护，请先结束或撤销保护后切换账户")
                     api = ManualExchange(profiles.pair(name))
                     if name:
                         api.sync()
@@ -927,6 +1111,8 @@ def run_panel():
                     profiles.select(name)
                     user_stream.stopped.set()
                     panel.market.stopped.set()
+                    if panel.protection:
+                        panel.protection.queue.put(False)
                     session.api.trading.close()
                     session.api.account_socket.close()
                     session = new
@@ -990,7 +1176,7 @@ def run_panel():
                             data["lastOrder"] = panel.last_order
                         data["orderUncertain"] = bool(panel.unknown)
                         data.update(locked=manual_lock, wallet=panel.wallet, closes=panel.close_details(payload.get("qty")),
-                                    ordersRevision=panel.orders_revision, pingMs=panel.api.trading.ping_ms,
+                                    ordersRevision=panel.orders_revision+(panel.protection.revision if panel.protection else 0), pingMs=panel.api.trading.ping_ms,
                                     tradingReady=bool(panel.api.key) and panel.api.trading.ready, privateReady=session.connected)
                         if payload.get("recovered") is True:
                             error_log.logger.warning("浏览器与本地交易服务连接已恢复")
