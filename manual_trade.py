@@ -166,6 +166,7 @@ class Panel:
         self.order_updates = threading.Condition(self.orders_lock)
         self.history_lock = threading.Lock()
         self.order_cache = {}
+        self.algo_history = {}
         self.last_order = None
         self.tracked_id = None
         self.history_sync = threading.Event()
@@ -620,11 +621,9 @@ class Panel:
                 protected=self.protection.rows(self.symbol) if self.protection else []
                 protected_by_id={r["id"]:r for r in protected}
                 if order_id is None and protected:
-                    ordinary=[o for oid,o in by_id.items() if oid not in protected_by_id]
-                    if not ordinary:
-                        order_id=max(protected,key=lambda r:r["time"])["id"]
-                    else:
-                        order_id=max(ordinary,key=lambda o:(o.get("time",0),int(o["orderId"])))["orderId"]
+                    candidates=[(o.get("time",0),int(oid),oid) for oid,o in by_id.items() if oid not in protected_by_id]
+                    candidates.extend((r["groupTime"],int(r["id"].split(":")[-1]),r["id"]) for r in protected)
+                    order_id=max(candidates)[2]
                 if str(order_id) in protected_by_id:
                     self.protection.cancel_group(protected_by_id[str(order_id)]["group"],self.symbol)
                     return "已撤销保护组"
@@ -702,9 +701,18 @@ class Panel:
             cid = PREFIX + uuid4().hex[:26]
             if self.protection and key in "qw":
                 self.protection.register(cid,self.symbol,leg,state["tick"],percentages)
+            deferred=False
             if self.protection and key in "as":
                 try:
-                    self.protection.reserve_close(self.symbol,leg,qty,cid)
+                    live=self.live.snapshot()
+                    capacity=None
+                    if live is not None:
+                        held=abs(D(live[0].get(leg,("0",))[0]))
+                        pending=sum(D(o["origQty"])-D(o["executedQty"]) for o in live[1]
+                                    if o["positionSide"]==leg and o["side"]==side
+                                    and not o.get("clientOrderId","").startswith("protect-"))
+                        capacity=min(maximum,max(D(0),held-pending))
+                    deferred=self.protection.plan_close(self.symbol,leg,qty,cid,capacity)
                 except Exception:
                     self.protection.settle_close(cid,D(0))
                     raise
@@ -730,6 +738,8 @@ class Panel:
                     self.protection.discard(cid)
                     self.protection.settle_close(cid,D(0))
                 raise
+            if deferred:
+                self.protection.queue.put(dict(e="ORDER_TRADE_UPDATE",o=dict(c=cid,X=result.get("status","NEW"),z=result.get("executedQty","0"))))
             self.latest_ack = int(result["orderId"])
             self.live.accepted(self.latest_ack,cid,leg,side,qty)
             stamp = result.get("updateTime") or int(time.time() * 1000)
@@ -766,6 +776,21 @@ class Panel:
                      "买入" if o["side"] == "BUY" else "卖出"), quantity=o["origQty"],
                      filled=o["executedQty"], price=o["price"], average=o.get("avgPrice","0"), status=o["status"])
                 for o in sorted(orders, key=lambda row: (row["time"], row["orderId"]), reverse=True)]
+
+    def pushed_algo(self,event):
+        order=event["o"]
+        if order["X"] not in ("CANCELED","EXPIRED","REJECTED") or order.get("ai"):
+            return
+        raw=dict(orderId=order["aid"],side=order["S"],positionSide=order["ps"],time=event["T"],
+                 origQty=order["q"],executedQty=order.get("aq") or "0",price=order.get("tp") or "0",
+                 avgPrice=order.get("ap") or "0",status=order["X"])
+        row=self.order_rows([raw])[0]
+        row.update(id="algo:"+row["id"],updated=event["T"])
+        with self.orders_lock:
+            self.algo_history[row["id"]]=row
+            if len(self.algo_history)>20:
+                del self.algo_history[min(self.algo_history,key=lambda k:self.algo_history[k]["updated"])]
+            self.orders_revision+=1
 
     def pushed_order(self, event):
         o = event["o"]
@@ -845,6 +870,7 @@ class Panel:
                     self.history_warning = ("历史快照鉴权失败（-2015），请核对权限和出口 IP 白名单"
                                             if auth else "订单快照未同步，可按 R 重试")
             with self.orders_lock:
+                algo_history=list(self.algo_history.values())
                 rows = sorted((row for _, row in self.order_cache.values()),
                               key=lambda r: (r["time"], int(r["id"])), reverse=True)
             working = ("NEW", "PARTIALLY_FILLED")
@@ -857,8 +883,9 @@ class Panel:
                         lookup[r["id"]]["filled"]=r["filled"]
                     else:
                         ordinary.append(r)
-            return dict(open=ordinary+sorted(protected,key=lambda r:r["time"],reverse=True),
-                        history=[r for r in rows if r["status"] not in working][:20], warning=self.history_warning)
+            active=sorted(ordinary+protected,key=lambda r:(r.get("groupTime",r["time"]),r.get("group",r["id"]),r.get("kind","")),reverse=True)
+            return dict(open=active,
+                        history=sorted(algo_history+[r for r in rows if r["status"] not in working],key=lambda r:r.get("updated",r["time"]),reverse=True)[:20], warning=self.history_warning)
 
     def overview(self, value, mode="QUEUE", force=False):
         if force and self.protection and self.protection.groups:
@@ -940,7 +967,7 @@ class ContractSession:
     def event(self, event):
         with self.stream_lock:
             panel = self.active[1]
-            if panel.protection and panel.protection.groups:
+            if panel.protection and (panel.protection.groups or panel.protection.deferred):
                 panel.protection.queue.put(event)
             if event.get("e") == "ACCOUNT_CONFIG_UPDATE":
                 with self.api.config_lock:
@@ -949,6 +976,8 @@ class ContractSession:
             if event.get("e") == "ACCOUNT_UPDATE":
                 panel.balance_event(event)
             panel.live.event(event)
+            if event.get("e")=="ALGO_UPDATE" and event["o"]["s"]==panel.symbol:
+                panel.pushed_algo(event)
             if event.get("e") == "ORDER_TRADE_UPDATE" and event["o"]["s"] == panel.symbol:
                 panel.pushed_order(event)
 
@@ -1095,7 +1124,7 @@ def run_panel():
                     profiles.delete(name)
                     pending_by_account.pop(name, None)
                 elif action == "use" and name != profiles.active():
-                    if panel.protection and panel.protection.groups:
+                    if panel.protection and (panel.protection.groups or panel.protection.deferred):
                         raise ValueError("当前账户有自动保护，请先结束或撤销保护后切换账户")
                     api = ManualExchange(profiles.pair(name))
                     if name:

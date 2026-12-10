@@ -399,7 +399,7 @@ main>header{margin:0 -12px;padding:8px 14px;background:var(--canvas);border:0;bo
 .orderColumn:has(>small:only-child)::after{flex:1;min-height:0}
 #tradeToast{bottom:14px;right:14px;left:auto;transform:none}
 .statusbar{padding:6px 12px}.statusbar button{background:var(--field);border:1px solid var(--line)}
-@media(max-width:639px){.layout .grid{grid-template-columns:1fr}#columns{grid-template-columns:repeat(2,minmax(0,1fr));overflow:auto}.ledger{flex:1 0 clamp(220px,38dvh,460px)}#symbol,#profileBadge{padding:3px;font-size:11px}main>header{gap:3px}.funds{padding-left:3px}}
+@media(max-width:639px){.layout .grid{grid-template-columns:repeat(2,minmax(0,1fr))}#columns{grid-template-columns:repeat(2,minmax(0,1fr));overflow:auto}.ledger{flex:1 0 clamp(220px,38dvh,460px)}#symbol,#profileBadge{padding:3px;font-size:11px}main>header{gap:3px}.funds{padding-left:3px}}
 .trade-tools button>*{pointer-events:none}
 .toolbar label{height:26px;padding:0 8px;background:var(--field);color:var(--muted);gap:4px}
 .toolbar label #qty{width:48px;height:24px;text-align:right;background:transparent;border:none;padding:0;font:600 12px ui-monospace,Menlo,monospace}
@@ -462,7 +462,10 @@ html[data-menu-keyboard] #optionMenu button:focus-visible{outline:1px solid var(
 .toolbar label input:focus{outline:none;box-shadow:none}
 .toolbar label.protect-input{padding:0 5px;gap:2px}
 .toolbar label.protect-input input{width:6ch;min-width:0;height:24px;padding:0;text-align:right;background:transparent;font:600 12px ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
-.toolbar .reverse{color:#f0b90b}
+.toolbar .reverse{color:var(--text);--reverse-tone:var(--long)}
+.toolbar #p{--reverse-tone:var(--short)}
+.toolbar .reverse:enabled{border-color:var(--reverse-tone);box-shadow:0 0 4px color-mix(in srgb,var(--reverse-tone) 38%,transparent)}
+.toolbar .reverse:enabled:hover{background:color-mix(in srgb,var(--reverse-tone) 13%,var(--field))}
 .toolbar .reverse:disabled{opacity:.35}
 .trade-params>label,.trade-params>button,.toolbar .trade-tools>button,.toolbar #cancel{flex:1 0 auto}
 .toolbar .trade-params input{flex:1 1 0;min-width:0}
@@ -483,13 +486,29 @@ html[data-menu-keyboard] #optionMenu button:focus-visible{outline:1px solid var(
   .trade-params,.toolbar .trade-tools{overflow-x:auto;scrollbar-width:thin}
   .trade-params>*,.trade-tools>*{flex-shrink:0}
 }
-#stack{height:42px;box-sizing:border-box}
-#stack .ticket{max-height:38px}
-
-#stack .protect-ticket{position:relative;display:inline-flex;flex:none}
-.protect-ticket .ticket{padding-right:24px}
-.protect-ticket .remove{position:absolute;right:2px;top:3px;padding:1px 4px}
-.protect-ticket.paired .ticket{border-color:#f0b90b}
+@media(max-width:560px){
+  .trade-params{display:grid;grid-template-columns:auto minmax(0,1.18fr) auto auto repeat(2,minmax(0,1fr));overflow:visible}
+  .trade-params #quoteState{font-size:15px}
+  .toolbar .trade-params label{min-width:0;padding:0 2px;gap:1px;font-size:10px}
+  .toolbar .trade-params input{width:0;padding:0;font-size:11px}
+  .toolbar .trade-params button{min-width:0;padding:0 3px;font-size:10px}
+  #tradeArea .grid button>span{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:4px}
+}
+@media(max-width:455px){
+  .trade-params{grid-template-columns:auto minmax(0,1.25fr) auto auto repeat(2,minmax(0,1fr))}
+  .toolbar .protect-input{position:relative;display:grid;grid-template-columns:1fr auto;align-content:center;line-height:10px}
+  .toolbar .trade-params .protect-input input{grid-row:2;width:100%;height:13px}
+  .protect-input span{grid-column:2;grid-row:2}
+}
+#stack{mask-image:linear-gradient(to right,black 96%,transparent)}
+.open-ticket,.protection-pair{position:relative;display:inline-flex;align-items:center;flex:none}
+#stack .open-ticket .ticket{padding-right:19px}
+.open-ticket .remove{position:absolute;right:1px;top:50%;transform:translateY(-50%);height:24px;width:16px;padding:0;border:0;border-radius:3px;background:transparent;color:var(--muted);font:14px/1 system-ui}
+.open-ticket .remove:is(:hover,:focus-visible){color:var(--text);background:var(--hover)}
+.ticket .kind{margin-left:4px;font:500 9px system-ui;color:var(--tone);vertical-align:middle}
+.protection-pair{gap:0;color:var(--muted)}
+.protection-pair .entry{font:10px ui-monospace,monospace;text-align:center;border-bottom:1px solid var(--line);padding:0 3px}
+.protection-pair:hover .ticket{border-color:var(--tone)}
 </style>
 <div id="marketAlert" aria-hidden="true"></div><main>
 <header><h1><button id="symbol" aria-label="选择合约" aria-haspopup="dialog">—</button></h1><button id="profileBadge" aria-label="账户切换与密钥配置" aria-haspopup="dialog">账户</button><details class="funds"><summary>权益 <strong id="equity">—</strong></summary><div>余额 <b id="balance">—</b><br><time id="walletTime"></time></div></details><div id="lights" aria-label="行情指标"><small id="move"></small><small id="flow"><span></span><i aria-hidden="true"></i></small></div>
@@ -515,7 +534,7 @@ html[data-menu-keyboard] #optionMenu button:focus-visible{outline:1px solid var(
 </section></div>
 
 <section class="ledger"><header><h2>历史订单 <small id="historyCount">0</small></h2><button id="hideCanceled">显示撤单</button><button id="sortOrders" aria-label="按完成时间排序，点击切换为价格排序"></button></header>
-<div id="columns"></div></section></main><footer class="statusbar"><button id="logs">v0.9.0-dev · 日志</button><span id="rateNotice"></span><span id="health"></span><div class="channels"><button id="connection" aria-describedby="channelTip">— ms</button><div id="channelTip" role="tooltip"><div id="marketChannel"></div><div id="tradeChannel"></div><div id="accountChannel"></div></div></div></footer>
+<div id="columns"></div></section></main><footer class="statusbar"><button id="logs">v0.9.1-dev · 日志</button><span id="rateNotice"></span><span id="health"></span><div class="channels"><button id="connection" aria-describedby="channelTip">— ms</button><div id="channelTip" role="tooltip"><div id="marketChannel"></div><div id="tradeChannel"></div><div id="accountChannel"></div></div></div></footer>
 <dialog id="logPanel"><header><h2>运行日志</h2><button id="logFolder">打开文件夹</button><button id="logClose" aria-label="关闭日志">×</button></header><pre id="logLines"></pre></dialog><div id="tradeToast" popover="manual" role="status" aria-live="polite"></div>
 <script>
 const el=id=>document.getElementById(id), qty=el('qty'), token=location.hash.slice(1)||sessionStorage.panelToken;
@@ -930,19 +949,26 @@ function paintOrders(){
   hideHelp();
   const available=cancelable();
   el('cancelCount').textContent=new Set(available.map(row=>row.group||row.id)).size;
-  el('stack').replaceChildren(...openRows.map(row=>{
-    const node=ticket(row,true);if(row===available[0])node.classList.add('next');
-    if(!row.group)return node;
-    const wrap=document.createElement('div'),remove=document.createElement('button');
-    wrap.className='protect-ticket';wrap.dataset.group=row.group;
-    node.querySelector('strong').prepend(row.kind==='tp'?'止盈 ':'止损 ');
-    node.style.setProperty('--tone',row.kind==='tp'?'#00c8b3':'#f6465d');
-    remove.className='remove';remove.textContent='×';remove.setAttribute('aria-label','撤销整组保护');
+  const stack=el('stack'), previous=stack.dataset.first;
+  const cards=[],pairs=new Map();
+  for(const row of openRows){
+    const wrap=document.createElement('div'),node=ticket(row,true),remove=document.createElement('button');
+    wrap.className='open-ticket';
+    if(row===available[0]||(row.group&&row.group===available[0]?.group))node.classList.add('next');
+    remove.className='remove';remove.textContent='×';remove.setAttribute('aria-label',row.group?'撤销整组保护':'撤销此单');
     remove.onclick=()=>enqueueCancel(row);wrap.append(node,remove);
-    for(const name of ['pointerenter','pointerleave'])wrap.addEventListener(name,()=>{for(const item of el('stack').querySelectorAll('.protect-ticket'))if(item.dataset.group===row.group)item.classList.toggle('paired',name==='pointerenter')});
-    return wrap;
-  }));
-  const recent=historyRows.filter(r=>!(hideCanceled&&r.status==='CANCELED'&&Number(r.filled)===0))
+    if(!row.group){cards.push(wrap);continue}
+    const badge=document.createElement('b');badge.className='kind';badge.textContent=row.kind==='tp'?'止盈':'止损';
+    node.querySelector('strong').append(badge);
+    let pair=pairs.get(row.group);
+    if(!pair){pair=document.createElement('div');pair.className='protection-pair';pairs.set(row.group,pair);cards.push(pair)}
+    else{const entry=document.createElement('span');entry.className='entry';entry.textContent=displayPrice(row.entry);entry.dataset.help='开仓成交均价';pair.append(entry)}
+    pair.append(wrap);
+  }
+  stack.replaceChildren(...cards);
+  stack.dataset.first=openRows[0]?.group||openRows[0]?.id||'';
+  if(previous!==stack.dataset.first)stack.scrollLeft=0;
+  const recent=historyRows.filter(r=>!hideCanceled||!['CANCELED','CANCELLED','EXPIRED','EXPIRED_IN_MATCH','REJECTED'].includes(r.status))
     .sort((a,b)=>(b.updated||b.time)-(a.updated||a.time));
   el('recent').replaceChildren(...recent.map(row=>ticket(row)));
   const sorted=byPrice?[...recent].sort((a,b)=>Number(ticketPrice(b,false))-Number(ticketPrice(a,false))):recent;
@@ -1149,7 +1175,7 @@ function helpFor(node){
   if(node.dataset.help)return node.dataset.help;
   if(node.dataset.details)return node.dataset.details;
   if(node.id==='sortOrders')return node.getAttribute('aria-label');
-  if(node.id==='hideCanceled')return '切换零成交撤单的显示。部分成交仍会保留。';
+  if(node.id==='hideCanceled')return '切换已撤销、已过期和已拒绝委托的显示，包括部分成交后撤销的委托。';
 
   if(node.classList.contains('row-details'))return '展开或收起这笔订单的委托、成交与耗时详情。';
   if(node.id==='move')return '买一与卖一中间价的 3 秒涨跌。当前亮灯阈值：'+node.dataset.limit+'。取近期绝对涨跌的第 95 百分位与 0.02% 中的较大值，有合约规格时还要求至少两跳。满 30 个历史样本后启用；涨亮青、跌亮红，同向幅度低于阈值的 80% 时熄灭。';

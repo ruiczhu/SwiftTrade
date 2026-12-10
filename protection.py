@@ -51,7 +51,9 @@ class Protection:
         self.path = STORE / (
             "protection-" + hashlib.sha256(api.key.encode()).hexdigest()[:24] + ".json"
         )
-        self.groups = json.loads(self.path.read_text()) if self.path.exists() else {}
+        journal = json.loads(self.path.read_text()) if self.path.exists() else {}
+        self.groups = journal.get("groups", journal)
+        self.deferred = journal.get("deferred", {})
         self.lock = threading.RLock()
         self.queue = SimpleQueue()
         self.revision = 0
@@ -60,7 +62,7 @@ class Protection:
     def save(self):
         self.revision += 1
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.groups))
+        tmp.write_text(json.dumps(dict(groups=self.groups, deferred=self.deferred)))
         tmp.replace(self.path)
 
     def register(self, cid, symbol, leg, tick, percentages):
@@ -219,6 +221,10 @@ class Protection:
                 dict(
                     id=("algo:" if kind == "sl" else "") + str(c["id"]),
                     group=cid,
+                    entry=g["price"],
+                    groupTime=max(
+                        ch.get("time", g["time"]) for ch in g["children"].values()
+                    ),
                     kind=kind,
                     time=c.get("time", g["time"]),
                     direction="平多" if g["leg"] == "LONG" else "平空",
@@ -256,6 +262,55 @@ class Protection:
                     self.save()
                     self.arm(g)
 
+    def plan_close(self, symbol, leg, quantity, client, capacity):
+        """Send first only when both the existing exits and new close fit the live leg."""
+        with self.lock:
+            lots = {
+                cid: g
+                for cid, g in self.groups.items()
+                if g["symbol"] == symbol and g["leg"] == leg and g["qty"] is not None
+            }
+            if not lots:
+                return False
+            exposure = sum(
+                max(
+                    D(g["qty"]),
+                    sum(
+                        D(c.get("quantity", g["qty"])) - D(c.get("filled", "0"))
+                        for c in g["children"].values()
+                    ),
+                )
+                for g in lots.values()
+            )
+            waiting = sum(
+                D(d["remaining"])
+                for d in self.deferred.values()
+                if d["symbol"] == symbol and d["leg"] == leg
+            )
+            if capacity is not None and quantity + exposure + waiting <= capacity:
+                self.deferred[client] = dict(
+                    symbol=symbol, leg=leg, remaining=str(quantity), lots=list(lots)
+                )
+                self.save()
+                return True
+            self.reserve_close(symbol, leg, quantity, client)
+            return False
+
+    def accepted_close(self, client, status, filled):
+        intent = self.deferred.get(client)
+        if intent is None:
+            return
+        remaining = D(intent["remaining"])
+        if status not in ("NEW", "PARTIALLY_FILLED"):
+            reserved = sum(
+                D(g.get("reserved", {}).get(client, "0")) for g in self.groups.values()
+            )
+            remaining = min(remaining, max(D(0), D(filled) - reserved))
+        if remaining:
+            self.reserve_close(intent["symbol"], intent["leg"], remaining, client)
+        del self.deferred[client]
+        self.save()
+
     def reserve_close(self, symbol, leg, quantity, client):
         with self.lock:
             for cid, g in sorted(self.groups.items(), key=lambda item: item[1]["time"]):
@@ -266,11 +321,18 @@ class Protection:
                     or not D(g["qty"])
                 ):
                     continue
+                intent = self.deferred.get(client)
+                if intent and (
+                    cid not in intent["lots"] or client in g.get("reserved", {})
+                ):
+                    continue
                 self.cancel_children(g)
                 size = D(g["qty"])
                 take = min(size, quantity)
                 g.setdefault("reserved", {})[client] = str(take)
                 g["qty"] = str(size - take)
+                if intent:
+                    intent["remaining"] = str(D(intent["remaining"]) - take)
                 self.save()
                 self.arm(g)
                 quantity -= take
@@ -279,6 +341,8 @@ class Protection:
 
     def settle_close(self, client, filled):
         with self.lock:
+            if client in self.deferred:
+                self.accepted_close(client, "CANCELED", filled)
             for cid, g in sorted(
                 list(self.groups.items()), key=lambda item: item[1]["time"]
             ):
@@ -319,6 +383,8 @@ class Protection:
             return
         if typ not in ("ORDER_TRADE_UPDATE", "ALGO_UPDATE"):
             return
+        if typ == "ORDER_TRADE_UPDATE" and cid in self.deferred:
+            self.accepted_close(cid, status, o.get("z") or "0")
         if typ == "ORDER_TRADE_UPDATE" and status in (
             "FILLED",
             "CANCELED",
@@ -374,6 +440,17 @@ class Protection:
                 return
 
     def reconcile(self):
+        for client, intent in list(self.deferred.items()):
+            try:
+                order = self.api.call(
+                    "/fapi/v1/order",
+                    dict(symbol=intent["symbol"], origClientOrderId=client),
+                    signed=True,
+                )
+                self.accepted_close(client, order["status"], order["executedQty"])
+            except Exception as exc:
+                self.api.report("平仓委托核对", exc)
+
         reservations = {
             (g["symbol"], client)
             for g in self.groups.values()
