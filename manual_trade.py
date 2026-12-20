@@ -158,6 +158,7 @@ class Panel:
         self.close_reservations = {}
         self.updated = 0
         self.last_action = 0
+        self.reverse_at = 0
         self.market = Market(api, symbol)
         self.live = LivePositions(symbol)
         self.orders_checked_at = 0
@@ -585,7 +586,10 @@ class Panel:
                 return f"旧仓已平 · 反向委托 {n} 待核对"
             return f"已反手 · {n}"
         finally:
-            self.live.invalidate()
+            # Preserve fills already delivered by the user stream. Force a fresh
+            # account baseline even if only the closing leg succeeded.
+            self.reverse_at = self.last_action = time.monotonic()
+            self.orders_checked_at = 0
             self.history_sync.set()
 
     def trade(self, key, value, mode="QUEUE", market=False, order_id=None, tp=None, sl=None, group=None):
@@ -899,7 +903,7 @@ class Panel:
             if self.unknown == cid:
                 self.unknown = None
         state = self.state
-        if force or state is None or time.monotonic() - self.updated >= 60:
+        if force or state is None or self.updated < self.reverse_at or time.monotonic() - self.updated >= 60:
             state = self.refresh()
         book = self.book()
         state, _ = self.streamed_state(state, book)
@@ -944,6 +948,8 @@ class ContractSession:
     def __init__(self, api):
         self.api = api
         self.active = (0, Panel(api))
+        if self.active[1].protection:
+            self.active[1].protection.on_terminal = self.protection_terminal
         self.operations = threading.Lock()
         self.catalog_lock = threading.Lock()
         self.catalog = {}
@@ -951,6 +957,18 @@ class ContractSession:
         self.pending = {}
         self.stream_lock = threading.Lock()
         self.connected = False
+
+    def protection_terminal(self, symbol, receipt):
+        panel = self.active[1]
+        if panel.symbol != symbol:
+            return
+        if not all(k in receipt for k in ("orderId", "side", "positionSide", "origQty", "executedQty", "price")):
+            panel.history_sync.set()
+            return
+        stamp = receipt.get("updateTime") or int(time.time()*1000)
+        with panel.orders_lock:
+            panel.record_order(dict(receipt, time=receipt.get("time", stamp), _cancelReceipt=True), stamp)
+        panel.live.canceled(int(receipt["orderId"]), receipt)
 
     def connection(self, connected):
         with self.stream_lock:

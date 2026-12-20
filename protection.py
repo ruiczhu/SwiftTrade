@@ -56,14 +56,17 @@ class Protection:
         self.deferred = journal.get("deferred", {})
         self.lock = threading.RLock()
         self.queue = SimpleQueue()
+        self.on_terminal = None
+        self.published = self.build_rows()
         self.revision = 0
         threading.Thread(target=self.run, daemon=True).start()
 
     def save(self):
-        self.revision += 1
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(dict(groups=self.groups, deferred=self.deferred)))
         tmp.replace(self.path)
+        self.published = self.build_rows()
+        self.revision += 1
 
     def register(self, cid, symbol, leg, tick, percentages):
         if any(map(D, percentages)):
@@ -89,7 +92,8 @@ class Protection:
         return self.api._request("/fapi/v1/" + path, params, method=method, signed=True)
 
     def arm(self, group):
-        if D(group["qty"]) <= 0:
+        if (D(group["qty"]) <= 0 or group.get("retiring") or group.get("finished")
+                or group.get("stopping")):
             return
         for kind, rate in zip(("sl", "tp"), reversed(group["rates"])):
             if not D(rate) or kind in group["children"]:
@@ -173,7 +177,7 @@ class Protection:
                     elif child.get("actual"):
                         result = self.api.write(
                             "DELETE",
-                            dict(symbol=group["symbol"], orderId=child["actual"]),
+                            dict(symbol=group["symbol"], orderId=int(child["actual"])),
                         )
                     else:
                         result = self.request(
@@ -181,7 +185,7 @@ class Protection:
                         )
                     self.account_fill(group, child, result.get("executedQty"))
                 except ExchangeError as exc:
-                    if exc.code != -2011:
+                    if exc.code not in (-2011, -2013):
                         raise
                     # A fill may beat the cancel. Verify its final status and quantity.
                     if kind == "sl" and not child.get("actual"):
@@ -190,7 +194,7 @@ class Protection:
                             dict(clientAlgoId=child["client"]),
                             signed=True,
                         )
-                        if order.get("actualOrderId"):
+                        if order.get("actualOrderId") not in (None, "", 0, "0"):
                             child["actual"] = str(order["actualOrderId"])
                         elif order["algoStatus"] not in (
                             "CANCELED",
@@ -202,7 +206,7 @@ class Protection:
                         query = (
                             dict(origClientOrderId=child["client"])
                             if kind == "tp"
-                            else dict(orderId=child["actual"])
+                            else dict(orderId=int(child["actual"]))
                         )
                         order = self.api.call(
                             "/fapi/v1/order",
@@ -212,33 +216,40 @@ class Protection:
                         if order["status"] in ("NEW", "PARTIALLY_FILLED"):
                             raise
                         self.account_fill(group, child, order["executedQty"])
+                        result = order
+                if kind == "tp" and getattr(self, "on_terminal", None) and result.get("status") in (
+                    "CANCELED", "FILLED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"
+                ):
+                    self.on_terminal(group["symbol"], result)
             del group["children"][kind]
             self.save()
 
     def rows(self, symbol):
-        with self.lock:
-            return [
-                dict(
-                    id=("algo:" if kind == "sl" else "") + str(c["id"]),
-                    group=cid,
-                    entry=g["price"],
-                    groupTime=max(
-                        ch.get("time", g["time"]) for ch in g["children"].values()
-                    ),
-                    kind=kind,
-                    time=c.get("time", g["time"]),
-                    direction="平多" if g["leg"] == "LONG" else "平空",
-                    quantity=c.get("quantity", g["qty"]),
-                    price=c["price"],
-                    average="0",
-                    filled=c.get("filled", "0"),
-                    status="NEW",
-                )
-                for cid, g in self.groups.items()
-                if g["symbol"] == symbol
-                for kind, c in g["children"].items()
-                if c["id"]
-            ]
+        # History polling must not wait for network I/O under the worker lock.
+        return [dict(row) for pair, row in self.published if pair == symbol]
+
+    def build_rows(self):
+        return [
+            (g["symbol"], dict(
+                id=("algo:" if kind == "sl" else "") + str(c["id"]),
+                group=cid,
+                entry=g["price"],
+                groupTime=max(
+                    ch.get("time", g["time"]) for ch in g["children"].values()
+                ),
+                kind=kind,
+                time=c.get("time", g["time"]),
+                direction="平多" if g["leg"] == "LONG" else "平空",
+                quantity=c.get("quantity", g["qty"]),
+                price=c["price"],
+                average="0",
+                filled=c.get("filled", "0"),
+                status="NEW",
+            ))
+            for cid, g in self.groups.items()
+            for kind, c in g["children"].items()
+            if c["id"]
+        ]
 
     def resize(self, symbol, leg, quantity=None):
         """Consume protected lots FIFO; retain protection for any remaining lot."""
@@ -371,15 +382,61 @@ class Protection:
             self.cancel_children(g)
             self.discard(cid)
 
+    def retire_flat(self, symbol, leg, stamp):
+        # Journal the whole leg first. A failed DELETE must not leave other
+        # lots active or allow a reconnect to recreate their exits.
+        lots = [(cid, g) for cid, g in self.groups.items()
+                if g["symbol"] == symbol and g["leg"] == leg and g["qty"] is not None
+                and (not stamp or g["time"] <= stamp) and not g.get("retiring")]
+        if not lots:
+            return
+        for _, g in lots:
+            g["retiring"] = True
+        self.save()
+        for cid, g in lots:
+            self.cleanup(cid, g)
+
+    def cleanup(self, cid, g, attempt=0):
+        # Cancel limits first, even when the conditional order is already gone.
+        executing = g.get("stopping") and not (g.get("finished") or g.get("retiring"))
+        failed = False
+        for kind in (("tp",) if executing else ("tp", "sl")):
+            if kind not in g["children"]:
+                continue
+            try:
+                self.cancel_children(g, g.get("finished"), only=kind)
+            except Exception as exc:
+                failed = True
+                self.api.report("保护撤单", exc)
+        if not failed:
+            if executing:
+                return
+            if g.get("reserved") and not g.get("retiring"):
+                g.pop("finished", None)
+                g["qty"] = "0"
+                self.save()
+            else:
+                self.discard(cid)
+        elif attempt < 2 and hasattr(self, "queue"):
+            retry = dict(e="_cleanup", parent=cid, attempt=attempt + 1)
+            timer = threading.Timer((1, 4)[attempt], self.queue.put, args=(retry,))
+            timer.daemon = True
+            timer.start()
+
     def update(self, event):
         typ = event.get("e")
         o = event.get("o", {})
         cid = o.get("c") or o.get("caid")
         status = o.get("X")
+        if typ == "_cleanup":
+            group = self.groups.get(event["parent"])
+            if group and (group.get("retiring") or group.get("finished") or group.get("stopping")):
+                self.cleanup(event["parent"], group, event["attempt"])
+            return
         if typ == "ACCOUNT_UPDATE":
             for p in event["a"].get("P", []):
                 if D(p["pa"]) == 0:
-                    self.resize(p["s"], p["ps"])
+                    self.retire_flat(p["s"], p["ps"], event.get("T"))
             return
         if typ not in ("ORDER_TRADE_UPDATE", "ALGO_UPDATE"):
             return
@@ -406,13 +463,28 @@ class Protection:
             for kind, c in list(g["children"].items()):
                 if c["client"] != cid and str(o.get("i", "")) != c.get("actual"):
                     continue
-                if typ == "ALGO_UPDATE" and o.get("ai"):
+                if g.get("retiring") or g.get("finished"):
+                    if status in ("FILLED", "FINISHED", "CANCELED", "EXPIRED", "REJECTED"):
+                        del g["children"][kind]
+                        if g["children"]:
+                            self.save()
+                        else:
+                            self.cleanup(parent, g)
+                    return
+                if typ == "ALGO_UPDATE" and o.get("ai") not in (None, "", 0, "0"):
                     c["actual"] = str(o["ai"])
                     self.save()
                 changed = self.account_fill(
                     g, c, o.get("aq") if typ == "ALGO_UPDATE" else o.get("z")
                 )
+                if kind == "tp" and g.get("stopping") and status != "FILLED":
+                    if status in ("CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"):
+                        del g["children"][kind]
+                        self.save()
+                    return
                 if status in ("EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"):
+                    if kind == "sl":
+                        g.pop("stopping", None)
                     del g["children"][kind]
                     self.save()
                     self.api.report(
@@ -427,14 +499,15 @@ class Protection:
                 ):
                     g["finished"] = kind
                     self.save()
-                    self.cancel_children(g, kind)
-                    g.pop("finished", None)
-                    if g.get("reserved"):
-                        g["qty"] = "0"
+                    self.cleanup(parent, g)
+                elif kind == "sl" and (changed or status in ("TRIGGERED", "PARTIALLY_FILLED")):
+                    # One market stop can generate hundreds of partial fills.
+                    # Cancel its peer once and never reprice it between trades.
+                    if not g.get("stopping"):
+                        g["stopping"] = True
                         self.save()
-                    else:
-                        self.discard(parent)
-                elif changed:
+                        self.cleanup(parent, g)
+                elif changed and not g.get("stopping"):
                     self.cancel_children(g, only="sl" if kind == "tp" else "tp")
                     self.arm(g)
                 return
@@ -472,13 +545,7 @@ class Protection:
         for cid, g in list(self.groups.items()):
             try:
                 if g.get("retiring") or g.get("finished"):
-                    self.cancel_children(g, g.get("finished"))
-                    if g.get("reserved") and not g.get("retiring"):
-                        g.pop("finished", None)
-                        g["qty"] = "0"
-                        self.save()
-                    else:
-                        self.discard(cid)
+                    self.cleanup(cid, g)
                     continue
                 if g["qty"] is None:
                     order = self.api.call(
@@ -516,7 +583,7 @@ class Protection:
                         )
                         c["id"] = str(order["algoId"])
                         status = order["algoStatus"]
-                        if order.get("actualOrderId"):
+                        if order.get("actualOrderId") not in (None, "", 0, "0"):
                             c["actual"] = str(order["actualOrderId"])
                             actual = self.api.call(
                                 "/fapi/v1/order",
@@ -524,7 +591,17 @@ class Protection:
                                 signed=True,
                             )
                             status = actual["status"]
+                            self.account_fill(g, c, actual.get("executedQty"))
+                            if status in ("NEW", "PARTIALLY_FILLED"):
+                                g["stopping"] = True
+                                self.save()
+                    if kind == "tp" and g.get("stopping") and status == "CANCELED":
+                        del g["children"][kind]
+                        self.save()
+                        continue
                     if status in ("EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"):
+                        if kind == "sl":
+                            g.pop("stopping", None)
                         del g["children"][kind]
                         self.save()
                         continue
@@ -535,8 +612,9 @@ class Protection:
                         "EXPIRED",
                         "REJECTED",
                     ):
-                        self.cancel_children(g, kind)
-                        self.discard(cid)
+                        g["finished"] = kind
+                        self.save()
+                        self.cleanup(cid, g)
                         break
                 if cid in self.groups:
                     self.save()
@@ -568,11 +646,16 @@ class Protection:
                 if excess > 0:
                     self.resize(symbol, leg, excess)
                 for g in self.groups.values():
+                    if g.get("retiring") or g.get("finished"):
+                        continue
                     if (
                         g["symbol"] == symbol
                         and g["leg"] == leg
                         and g["qty"] is not None
                     ):
+                        if g.get("stopping"):
+                            self.cancel_children(g, only="tp")
+                            continue
                         for kind, c in list(g["children"].items()):
                             remaining = D(c.get("quantity", g["qty"])) - D(
                                 c.get("filled", "0")

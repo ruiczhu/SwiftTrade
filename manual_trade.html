@@ -534,7 +534,7 @@ html[data-menu-keyboard] #optionMenu button:focus-visible{outline:1px solid var(
 </section></div>
 
 <section class="ledger"><header><h2>历史订单 <small id="historyCount">0</small></h2><button id="hideCanceled">显示撤单</button><button id="sortOrders" aria-label="按完成时间排序，点击切换为价格排序"></button></header>
-<div id="columns"></div></section></main><footer class="statusbar"><button id="logs">v0.9.1-dev · 日志</button><span id="rateNotice"></span><span id="health"></span><div class="channels"><button id="connection" aria-describedby="channelTip">— ms</button><div id="channelTip" role="tooltip"><div id="marketChannel"></div><div id="tradeChannel"></div><div id="accountChannel"></div></div></div></footer>
+<div id="columns"></div></section></main><footer class="statusbar"><button id="logs">v0.9.2-dev · 日志</button><span id="rateNotice"></span><span id="health"></span><div class="channels"><button id="connection" aria-describedby="channelTip">— ms</button><div id="channelTip" role="tooltip"><div id="marketChannel"></div><div id="tradeChannel"></div><div id="accountChannel"></div></div></div></footer>
 <dialog id="logPanel"><header><h2>运行日志</h2><button id="logFolder">打开文件夹</button><button id="logClose" aria-label="关闭日志">×</button></header><pre id="logLines"></pre></dialog><div id="tradeToast" popover="manual" role="status" aria-live="polite"></div>
 <script>
 const el=id=>document.getElementById(id), qty=el('qty'), token=location.hash.slice(1)||sessionStorage.panelToken;
@@ -771,7 +771,8 @@ async function books(){
     lastGray=gray;localLinkLost=false;if(version===selection.version){if(ordersRevision!==b.ordersRevision&&!orderRefreshTimer){
       orderRefreshTimer=setTimeout(()=>{orderRefreshTimer=null;updateHistory()},0);
     }
-    positionSizes=b.positionSizes||{};channelIssues=b.issues||{};renderIssues();
+    if(rev===revision)positionSizes=b.positionSizes||{};
+    channelIssues=b.issues||{};renderIssues();
     if(b.usage){
       const u=b.usage;
       el('channelTip').dataset.help='最近 REST 回包的 IP 用量（1 分钟）：'+(u.weight??'—')+
@@ -869,7 +870,14 @@ async function act(k,extra=null){
     }
     actionNotice=r.orderId?(el(k).querySelector('.order-label')?.textContent||el(k).textContent.trim())+'委托已受理 · #'+r.orderId:r.message}
   catch(e){actionNotice=e.message.includes('待核对')||e instanceof TypeError?'本次操作回执待核对':'本次操作未完成 · 见日志'}
-  finally{busy=false;revision++;render();notifyTrade(actionNotice,/待核对|未完成/.test(actionNotice));if(!tradingReady||actionNotice.includes('待核对'))refresh()}
+  finally{
+    busy=false;revision++;
+    if(k==='o'||k==='p'){
+      positionSizes={};liveCloses=null;detail=null;stateAt=0;
+      refresh();updateHistory()
+    }else if(!tradingReady||actionNotice.includes('待核对'))refresh()
+    render();notifyTrade(actionNotice,/待核对|未完成/.test(actionNotice))
+  }
 }
 for(const id of ['tp','sl'])el(id).onkeydown=e=>{if(e.key==='Enter'){
     e.preventDefault();const input=el(id),value=input.value.trim();
