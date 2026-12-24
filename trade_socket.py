@@ -173,6 +173,7 @@ class LivePositions:
         self.version = 0
         self.synced = 0
         self.legs = {}
+        self.break_even = {}
         self.known_legs = set()
         self.orders = {}
         self.latest_seen = 0
@@ -184,6 +185,7 @@ class LivePositions:
     def connection(self, connected):
         with self.lock:
             self.known_legs.clear()
+            self.break_even.clear()
             self.position_time.clear()
             self.pending_fills.clear()
             self.cancel_gaps.clear()
@@ -202,6 +204,7 @@ class LivePositions:
             if version != self.version or not self.connected:
                 return
             self.legs = {p["positionSide"]: (p["positionAmt"], p["entryPrice"]) for p in positions}
+            self.break_even = {p["positionSide"]: p.get("breakEvenPrice") for p in positions}
             self.known_legs = {"LONG","SHORT"}
             self.orders = {int(o["orderId"]): o for o in orders}
             self.pending_fills.clear()
@@ -244,6 +247,7 @@ class LivePositions:
                                                     if v[0]!=leg or v[1]>stamp}
                         self.known_legs.add(leg)
                         self.legs[p["ps"]] = (p["pa"], p["ep"])
+                        self.break_even[leg] = p.get("bep")
             elif event["e"] == "ORDER_TRADE_UPDATE":
                 o = event["o"]
                 if o["s"] != self.symbol:
@@ -292,8 +296,18 @@ class LivePositions:
         with self.lock:
             return {leg:value[0] for leg,value in self.projected_legs().items()} if self.connected else {}
 
-    def snapshot(self):
+    def snapshot(self, *, with_break_even=False):
         with self.lock:
             if not self.connected or not self.synced:
                 return None
-            return self.projected_legs(),list(self.orders.values()),self.latest_seen
+            data = self.projected_legs(), list(self.orders.values()), self.latest_seen
+            if not with_break_even:
+                return data
+            # Pending fills change the position before its exchange price arrives.
+            prices = self.break_even.copy()
+            for leg, *_ in self.pending_fills.values():
+                prices.pop(leg, None)
+            for leg, _, final, seen in self.cancel_gaps.values():
+                if final > seen:
+                    prices.pop(leg, None)
+            return (*data, prices)

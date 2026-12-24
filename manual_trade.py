@@ -3,11 +3,12 @@ import fcntl
 import json
 import re
 import secrets
+import sqlite3
 import subprocess
 import threading
 import time
 from contextlib import nullcontext
-from decimal import Decimal as D, ROUND_FLOOR
+from decimal import Decimal as D, InvalidOperation, ROUND_FLOOR
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
@@ -15,6 +16,7 @@ from uuid import uuid4
 import error_log
 from exchange import READ_BACKOFF, Binance, ExchangeError, diagnostic
 from manual_market import Market
+from order_history import DIRECTIONS, OrderHistory
 from protection import Protection, rates
 from profiles import Profiles, STORE
 from trade_socket import TradeSocket, UserStream, LivePositions
@@ -148,11 +150,31 @@ def liquidation(state, leg, qty, price):
     return format(safe.quantize(state["tick"].normalize()), "f")
 
 
+def exchange_costs(entry, reported):
+    result = {"cost": entry}
+    if not entry or not reported:
+        return result
+    try:
+        price = D(reported)
+        if price.is_finite() and price > 0:
+            result["breakEven"] = format(price, "f")
+            result["breakEvenDelta"] = format(price - D(entry), "+f")
+    except InvalidOperation:
+        pass
+    return result
+
+
+def shadowed_orders(protected):
+    return ({str(r["actual"]) for r in protected if r.get("actual")},
+            {r["client"] for r in protected if r.get("pending") and r.get("client")})
+
+
 class Panel:
     def __init__(self, api, symbol=SYMBOL, base="SOXL", margin="USDT"):
         self.symbol, self.base, self.margin = symbol, base, margin
         self.api = api
         self.protection = vars(api).get("protection")
+        self.journal = vars(api).get("journal")
         self.lock = threading.Lock()
         self.state = None
         self.close_reservations = {}
@@ -167,6 +189,7 @@ class Panel:
         self.order_updates = threading.Condition(self.orders_lock)
         self.history_lock = threading.Lock()
         self.order_cache = {}
+        self.terminal_ids = {}  # Keep a bounded replay guard after evicting full rows.
         self.algo_history = {}
         self.last_order = None
         self.tracked_id = None
@@ -348,17 +371,17 @@ class Panel:
         cached = self.projected_cache
         if cached and cached[0] is baseline and cached[1] == inputs:
             return cached[2]
-        live = self.live.snapshot()
+        live = self.live.snapshot(with_break_even=True)
         changed = False
         if live:
-            legs, orders, _ = live
+            legs, orders, _, prices = live
             old_positions = {p["positionSide"]: p for p in state["positions"]}
             positions = []
             for leg, (size, entry) in legs.items():
                 old = old_positions.get(leg, {})
                 changed |= D(size) != D(old.get("positionAmt", 0)) or D(entry) != D(old.get("entryPrice", 0))
                 if D(size):
-                    position = dict(old, positionSide=leg, positionAmt=size, entryPrice=entry)
+                    position = dict(old, positionSide=leg, positionAmt=size, entryPrice=entry, breakEvenPrice=prices.get(leg))
                     if state["isolated"] and D(size) != D(old.get("positionAmt", 0)):
                         # Retain allocated margin on the surviving quantity and add initial margin on fills.
                         before, after = abs(D(old.get("positionAmt", 0))), abs(D(size))
@@ -406,11 +429,11 @@ class Panel:
                     if o.get("clientOrderId","").startswith("protect-") and o["positionSide"]==leg),D(0))
 
     def close_details(self, value=None):
-        snapshot = self.live.snapshot()
+        snapshot = self.live.snapshot(with_break_even=True)
         state = self.state
         if snapshot is None or not state:
             return None
-        legs, orders, _ = snapshot
+        legs, orders, _, prices = snapshot
         details = {}
         for key in ("a", "s"):
             side, leg = ACTIONS[key]
@@ -419,7 +442,7 @@ class Panel:
                           if o["side"]==side and o["positionSide"]==leg and not o.get("clientOrderId","").startswith("protect-"))
             maximum = max(D(0),min(state["maximum"],held-pending))
             details[key] = dict(held=str(held), maximum=str(maximum),
-                                cost=legs[leg][1] if held else None)
+                                **exchange_costs(legs[leg][1] if held else None, prices.get(leg)))
             if value:
                 qty = amount(value)
                 candidate = min(qty,maximum)
@@ -474,7 +497,7 @@ class Panel:
                 if self.protection:
                     for cid,g in list(self.protection.groups.items()):
                         if g["symbol"]==self.symbol:
-                            self.protection.discard(cid)
+                            self.protection.discard(cid, reason="全部撤销")
             finally:
                 self.live.invalidate()
                 self.history_sync.set()
@@ -558,6 +581,13 @@ class Panel:
             self.unknown=cid
             receipt=self.reversal_receipt(cid,receipt)
             self.unknown=None
+            if self.journal and receipt.get("orderId") is not None:
+                stamp = receipt.get("updateTime") or self.api.now()
+                raw = dict(time=stamp, side=side, positionSide=leg, origQty=str(size),
+                           price="0", avgPrice="0", executedQty="0", type="MARKET", clientOrderId=cid)
+                raw.update(receipt)
+                with self.orders_lock:
+                    self.record_order(raw, stamp)
             if self.protection and receipt.get("status")=="FILLED":
                 self.protection.queue.put(dict(e="ORDER_TRADE_UPDATE",T=receipt.get("updateTime",int(time.time()*1000)),
                                                o=dict(c=cid,X="FILLED",z=receipt["executedQty"],ap=receipt.get("avgPrice"),i=receipt["orderId"])))
@@ -582,6 +612,9 @@ class Panel:
                 error_log.logger.info("反手保证金不足，调整数量 %s → %s",n,reduced)
                 opened=send(opening,reduced)
                 n=reduced
+            if self.journal and closed.get("orderId") and opened.get("orderId"):
+                self.journal.link(symbol, closed["orderId"], dict(reverseId=str(opened["orderId"])))
+                self.journal.link(symbol, opened["orderId"], dict(reverseId=str(closed["orderId"])))
             if opened.get("status")!="FILLED":
                 return f"旧仓已平 · 反向委托 {n} 待核对"
             return f"已反手 · {n}"
@@ -592,7 +625,7 @@ class Panel:
             self.orders_checked_at = 0
             self.history_sync.set()
 
-    def trade(self, key, value, mode="QUEUE", market=False, order_id=None, tp=None, sl=None, group=None):
+    def trade(self, key, value, mode="QUEUE", market=False, order_id=None, tp=None, sl=None, group=None, kind=None):
         start = time.monotonic_ns()
         if not self.lock.acquire(False):
             raise ValueError("上一操作处理中")
@@ -607,8 +640,17 @@ class Panel:
             if key=="cancelAll":
                 return self.cancel_all()
             if key == "cancel":
-                if group and self.protection:
-                    self.protection.cancel_group(group,self.symbol)
+                # A stale or malformed single-side request must never fall
+                # through to canceling a whole group or the latest order.
+                if kind is not None or group is not None:
+                    if not isinstance(group, str) or not group or not self.protection:
+                        raise ValueError("保护单信息无效，请核对挂单")
+                    if kind is not None:
+                        if kind not in ("tp", "sl") or not isinstance(order_id, str) or not order_id:
+                            raise ValueError("请选择有效的保护单")
+                        self.protection.cancel_side(group, self.symbol, kind, order_id)
+                        return "已撤销止盈" if kind == "tp" else "已撤销止损"
+                    self.protection.cancel_group(group, self.symbol)
                     return "已撤销保护组"
                 live = self.live.snapshot()
                 orders = list(live[1]) if live else list((self.state or {}).get("orders", []))
@@ -623,6 +665,15 @@ class Panel:
                             by_id[oid] = dict(orderId=oid,time=row["time"],clientOrderId=row["client"],side=side,positionSide=leg,
                                               origQty=row["quantity"],executedQty=row["filled"])
                 protected=self.protection.rows(self.symbol) if self.protection else []
+                unavailable = {r["id"] for r in protected if not r.get("cancelable", True)}
+                actual, pending = shadowed_orders(protected)
+                unavailable.update(actual)
+                unavailable.update(oid for oid, order in by_id.items() if order.get("clientOrderId") in pending)
+                if str(order_id) in unavailable:
+                    raise ValueError("保护单状态待确认")
+                protected = [r for r in protected if r["id"] not in unavailable]
+                for oid in unavailable:
+                    by_id.pop(oid, None)
                 protected_by_id={r["id"]:r for r in protected}
                 if order_id is None and protected:
                     candidates=[(o.get("time",0),int(oid),oid) for oid,o in by_id.items() if oid not in protected_by_id]
@@ -652,6 +703,8 @@ class Panel:
                         self.record_order(raw,stamp)
                         self.tracked_id = oid
                         self.last_order = self.order_cache[oid][1]
+                    if self.journal:
+                        self.journal.link(self.symbol, oid, dict(cancelReason="手动撤单"))
                     self.live.canceled(int(oid),receipt)
                     self.close_reservations.pop(oid,None)
                 return f"已撤单 #{order['orderId']}"
@@ -770,8 +823,9 @@ class Panel:
             self.lock.release()
 
     def history(self):
-        orders = self.private("/fapi/v1/allOrders", symbol=self.symbol, limit=20)
-        return self.order_rows(orders)
+        if self.journal:
+            return self.journal.read(self.symbol, {"hideCanceled": False})["history"]
+        return self.order_rows(self.private("/fapi/v1/openOrders", symbol=self.symbol))
 
     def order_rows(self, orders):
         directions = {("BUY", "LONG"): "开多", ("SELL", "LONG"): "平多",
@@ -783,13 +837,18 @@ class Panel:
 
     def pushed_algo(self,event):
         order=event["o"]
-        if order["X"] not in ("CANCELED","EXPIRED","REJECTED") or order.get("ai"):
+        if order["X"] not in ("CANCELED","EXPIRED","REJECTED") or order.get("ai") not in (None, "", 0, "0"):
             return
         raw=dict(orderId=order["aid"],side=order["S"],positionSide=order["ps"],time=event["T"],
                  origQty=order["q"],executedQty=order.get("aq") or "0",price=order.get("tp") or "0",
                  avgPrice=order.get("ap") or "0",status=order["X"])
         row=self.order_rows([raw])[0]
         row.update(id="algo:"+row["id"],updated=event["T"])
+        symbol = order.get("s", self.symbol)
+        if self.journal:
+            self.journal.record(symbol, row)
+        if symbol != self.symbol:
+            return
         with self.orders_lock:
             self.algo_history[row["id"]]=row
             if len(self.algo_history)>20:
@@ -804,6 +863,12 @@ class Panel:
         raw["_event"] = True
         if o.get("x") == "TRADE" and D(o.get("l","0")) == D(o["z"]) > 0:
             raw["_firstFill"] = raw["time"]
+        if o.get("s", self.symbol) != self.symbol:
+            if self.journal:
+                row = self.order_rows([raw])[0]
+                row.update(updated=event["T"], client=raw["clientOrderId"], priceMatch=raw["priceMatch"])
+                self.journal.record(o["s"], row)
+            return
         with self.orders_lock:
             self.record_order(raw, event["T"])
             self.order_updates.notify_all()
@@ -816,9 +881,12 @@ class Panel:
         key = row["id"]
         previous = self.order_cache.get(key)
         working = ("NEW", "PARTIALLY_FILLED")
+        if not previous and not ack and key in self.terminal_ids and row["status"] in working:
+            return
         if previous:
             old_stamp, old = previous
-            if ack or (old["status"] not in working and row["status"] in working):
+            if (ack or (old["status"] not in working and row["status"] in working)
+                    or (old["status"] == "FILLED" and row["status"] != "FILLED")):
                 return
             if old_stamp > stamp or D(row["filled"]) < D(old["filled"]):
                 return
@@ -841,6 +909,8 @@ class Panel:
         # A minimal ACK has no exchange timestamp. The first exchange update wins.
         if previous is None or previous[1] != row:
             self.orders_revision += 1
+            if self.journal:
+                self.journal.record(self.symbol, row)
         self.order_cache[key] = (0 if ack and row["status"] == "NEW" else stamp, row)
         if key == self.tracked_id or (self.tracked_id is None and raw.get("clientOrderId","").startswith(PREFIX)
                                       and (not self.last_order or int(key) >= int(self.last_order["id"]))):
@@ -850,23 +920,26 @@ class Panel:
                               key=lambda r: (r["updated"], int(r["id"])), reverse=True)
             for expired in finished[20:]:
                 self.order_cache.pop(expired["id"])
+                self.terminal_ids[expired["id"]] = None
+                if len(self.terminal_ids) > 4096:
+                    self.terminal_ids.pop(next(iter(self.terminal_ids)))
 
-    def order_lists(self, connected, force=False):
+    def order_lists(self, connected, force=False, options=None):
         with self.history_lock:
             if force or self.history_sync.is_set():
                 self.history_sync.clear()
                 with self.orders_lock:
                     before = self.order_cache.copy()
                 try:
-                    orders = self.private("/fapi/v1/allOrders", symbol=self.symbol, limit=20)
                     opens = self.private("/fapi/v1/openOrders", symbol=self.symbol)
-                    seen = {str(o["orderId"]) for o in orders + opens}
+                    seen = {str(o["orderId"]) for o in opens}
                     with self.orders_lock:
                         for key, value in before.items():
-                            if key not in seen and self.order_cache.get(key) is value:
+                            if (key not in seen and self.order_cache.get(key) is value
+                                    and value[1]["status"] in ("NEW", "PARTIALLY_FILLED")):
                                 del self.order_cache[key]
                                 self.orders_revision += 1
-                        for order in orders + opens:
+                        for order in opens:
                             self.record_order(order, order.get("updateTime", order["time"]))
                     self.history_warning = ""
                 except (ConnectionError, ExchangeError, ValueError) as exc:
@@ -881,15 +954,31 @@ class Panel:
             protected=self.protection.rows(self.symbol) if self.protection else []
             lookup={r["id"]:r for r in protected}
             ordinary=[]
+            actual, pending = shadowed_orders(protected)
             for r in rows:
+                if r["id"] in actual or r.get("client") in pending:
+                    continue
                 if r["status"] in working:
                     if r["id"] in lookup:
                         lookup[r["id"]]["filled"]=r["filled"]
                     else:
                         ordinary.append(r)
             active=sorted(ordinary+protected,key=lambda r:(r.get("groupTime",r["time"]),r.get("group",r["id"]),r.get("kind","")),reverse=True)
-            return dict(open=active,
-                        history=sorted(algo_history+[r for r in rows if r["status"] not in working],key=lambda r:r.get("updated",r["time"]),reverse=True)[:20], warning=self.history_warning)
+            if self.journal:
+                try:
+                    result = self.journal.read(self.symbol, options or {})
+                    result["warning"] = self.history_warning or result["warning"]
+                    return dict(open=active, **result)
+                except (sqlite3.Error, json.JSONDecodeError) as exc:
+                    self.api.report("本地历史", exc)
+            # Keep live orders usable if local storage becomes unavailable.
+            recent = algo_history + [r for r in rows if r["status"] not in working]
+            if (options or {}).get("hideCanceled", True):
+                recent = [r for r in recent if D(r["filled"]) > 0]
+            recent.sort(key=lambda r: r.get("updated", r["time"]), reverse=True)
+            columns = [[r for r in recent if r["direction"] == d] for d in DIRECTIONS]
+            return dict(open=active, history=recent[:20], columns=columns, counts=list(map(len, columns)),
+                        warning="本地历史不可用，仅显示内存中的近期记录")
 
     def overview(self, value, mode="QUEUE", force=False):
         if force and self.protection and self.protection.groups:
@@ -927,6 +1016,7 @@ class Panel:
             if held:
                 item["cost"] = format(entry, "f")
                 if key in "as":
+                    item.update(exchange_costs(item["cost"], position.get("breakEvenPrice")))
                     mark = D(book.get("mark") or price)
                     item["currentLiq"] = liquidation(state, ACTIONS[key][1], D(0), mark)
             if key in "as" and qty and maximum > 0:
@@ -947,9 +1037,18 @@ class Panel:
 class ContractSession:
     def __init__(self, api):
         self.api = api
+        if isinstance(api, ManualExchange) and api.key:
+            try:
+                api.journal = OrderHistory(api)
+            except (OSError, sqlite3.Error) as exc:
+                api.report("本地历史", exc)
+        self.journal = vars(api).get("journal")
         self.active = (0, Panel(api))
         if self.active[1].protection:
             self.active[1].protection.on_terminal = self.protection_terminal
+            if self.journal:
+                self.active[1].protection.on_link = self.journal.link
+                self.active[1].protection.publish_links()
         self.operations = threading.Lock()
         self.catalog_lock = threading.Lock()
         self.catalog = {}
@@ -972,6 +1071,8 @@ class ContractSession:
 
     def connection(self, connected):
         with self.stream_lock:
+            if self.journal and self.connected != connected:
+                self.journal.connection(connected, self.active[1])
             self.connected = connected
             self.active[1].live.connection(connected)
             if connected:
@@ -994,9 +1095,11 @@ class ContractSession:
             if event.get("e") == "ACCOUNT_UPDATE":
                 panel.balance_event(event)
             panel.live.event(event)
-            if event.get("e")=="ALGO_UPDATE" and event["o"]["s"]==panel.symbol:
+            if event.get("e")=="ALGO_UPDATE":
                 panel.pushed_algo(event)
-            if event.get("e") == "ORDER_TRADE_UPDATE" and event["o"]["s"] == panel.symbol:
+            if event.get("e") == "ORDER_TRADE_UPDATE":
+                if self.journal:
+                    self.journal.fill(event)
                 panel.pushed_order(event)
 
     def contracts(self, force=False):
@@ -1043,7 +1146,12 @@ class ContractSession:
             if path == "/leverage":
                 return dict(message=panel.change_leverage(payload.get("value")))
             before = panel.latest_ack
-            message = panel.trade(payload["key"],payload.get("qty"),payload.get("mode","QUEUE"),market=payload.get("market") is True, order_id=payload.get("orderId"), tp=payload.get("tp"),sl=payload.get("sl"),group=payload.get("group"))
+            message = panel.trade(
+                payload["key"], payload.get("qty"), payload.get("mode", "QUEUE"),
+                market=payload.get("market") is True, order_id=payload.get("orderId"),
+                tp=payload.get("tp"), sl=payload.get("sl"), group=payload.get("group"),
+                kind=payload.get("kind"),
+            )
             return dict(message=message, orderId=str(panel.latest_ack) if panel.latest_ack != before else None)
         finally:
             self.operations.release()
@@ -1162,6 +1270,8 @@ def run_panel():
                         panel.protection.queue.put(False)
                     session.api.trading.close()
                     session.api.account_socket.close()
+                    if session.journal:
+                        session.journal.close()
                     session = new
                     user_stream = start_streams(new)
                 return dict(**profiles.view(), current=dict(**session.selection(),profile=profiles.active()))
@@ -1196,7 +1306,7 @@ def run_panel():
                     data = self.change(payload)
                 elif self.path == "/history":
                     panel = session.checked(payload)
-                    data = panel.order_lists(session.connected, payload.get("force") is True) if panel.api.key else dict(open=[],history=[])
+                    data = panel.order_lists(session.connected, payload.get("force") is True, payload) if panel.api.key else dict(open=[],history=[])
                 elif self.path in ("/book", "/state"):
                     panel = session.checked(payload)
                     if self.path == "/state":
@@ -1223,7 +1333,7 @@ def run_panel():
                             data["lastOrder"] = panel.last_order
                         data["orderUncertain"] = bool(panel.unknown)
                         data.update(locked=manual_lock, wallet=panel.wallet, closes=panel.close_details(payload.get("qty")),
-                                    ordersRevision=panel.orders_revision+(panel.protection.revision if panel.protection else 0), pingMs=panel.api.trading.ping_ms,
+                                    ordersRevision=panel.orders_revision+(panel.protection.revision if panel.protection else 0)+(panel.journal.revision if panel.journal else 0), pingMs=panel.api.trading.ping_ms,
                                     tradingReady=bool(panel.api.key) and panel.api.trading.ready, privateReady=session.connected)
                         if payload.get("recovered") is True:
                             error_log.logger.warning("浏览器与本地交易服务连接已恢复")
@@ -1279,6 +1389,8 @@ def run_panel():
             user_stream.stopped.set()
             session.api.trading.close()
             session.api.account_socket.close()
+            if session.journal:
+                session.journal.close()
         server.server_close()
         READ_BACKOFF.flush_minutes(final=True)
 

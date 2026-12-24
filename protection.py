@@ -57,6 +57,7 @@ class Protection:
         self.lock = threading.RLock()
         self.queue = SimpleQueue()
         self.on_terminal = None
+        self.on_link = None
         self.published = self.build_rows()
         self.revision = 0
         threading.Thread(target=self.run, daemon=True).start()
@@ -67,6 +68,39 @@ class Protection:
         tmp.replace(self.path)
         self.published = self.build_rows()
         self.revision += 1
+        self.publish_links()
+
+    @staticmethod
+    def child_id(kind, child):
+        return ("algo:" if kind == "sl" else "") + str(child["id"])
+
+    def publish_links(self):
+        """Enqueue history links only when an ID or cancellation reason changes."""
+        callback = getattr(self, "on_link", None)
+        if not callback:
+            return
+        previous = getattr(self, "_links", {})
+        current = {}
+        for cid, group in self.groups.items():
+            for kind, child in group["children"].items():
+                ids = []
+                if child.get("id"):
+                    ids.append(self.child_id(kind, child))
+                if child.get("actual"):
+                    ids.append(str(child["actual"]))
+                for oid in ids:
+                    key = (group["symbol"], oid)
+                    meta = dict(group=cid, parent=group["parent"], entry=group["price"], kind=kind)
+                    if child.get("cancelReason"):
+                        meta["cancelReason"] = child["cancelReason"]
+                    if previous.get(key) != meta:
+                        try:
+                            callback(*key, meta)
+                        except Exception as exc:
+                            self.api.report("历史关联", exc)
+                            continue
+                    current[key] = meta
+        self._links = current
 
     def register(self, cid, symbol, leg, tick, percentages):
         if any(map(D, percentages)):
@@ -82,9 +116,13 @@ class Protection:
                 )
                 self.save()
 
-    def discard(self, cid):
+    def discard(self, cid, reason=None):
         with self.lock:
             if cid in self.groups:
+                if reason:
+                    for child in self.groups[cid]["children"].values():
+                        child["cancelReason"] = reason
+                    self.publish_links()
                 del self.groups[cid]
                 self.save()
 
@@ -96,7 +134,7 @@ class Protection:
                 or group.get("stopping")):
             return
         for kind, rate in zip(("sl", "tp"), reversed(group["rates"])):
-            if not D(rate) or kind in group["children"]:
+            if not D(rate) or kind in group["children"] or kind in group.get("disabled", ()):
                 continue
             price = trigger(group["price"], rate, group["leg"], kind, group["tick"])
             cid = "protect-" + uuid4().hex[:24]
@@ -166,19 +204,25 @@ class Protection:
         self.save()
         return True
 
-    def cancel_children(self, group, finished=None, only=None):
+    def cancel_children(self, group, finished=None, only=None, reason="持仓调整"):
         for kind, child in list(group["children"].items()):
             if only and kind != only:
                 continue
             if kind != finished:
+                result = {}
                 try:
                     if kind == "tp":
                         result = self.api.cancel(group["symbol"], child["client"])
                     elif child.get("actual"):
-                        result = self.api.write(
-                            "DELETE",
+                        # A triggered stop is already executing as a market close.
+                        # Query its terminal state, never try to cancel that close.
+                        result = self.api.call(
+                            "/fapi/v1/order",
                             dict(symbol=group["symbol"], orderId=int(child["actual"])),
+                            signed=True,
                         )
+                        if result["status"] in ("NEW", "PARTIALLY_FILLED"):
+                            raise ValueError("止损成交待核对")
                     else:
                         result = self.request(
                             "algoOrder", "DELETE", clientAlgoId=child["client"]
@@ -217,10 +261,15 @@ class Protection:
                             raise
                         self.account_fill(group, child, order["executedQty"])
                         result = order
+                if result.get("status") != "FILLED":
+                    child["cancelReason"] = reason
+                    self.publish_links()
                 if kind == "tp" and getattr(self, "on_terminal", None) and result.get("status") in (
                     "CANCELED", "FILLED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"
                 ):
                     self.on_terminal(group["symbol"], result)
+            if child.get("canceling"):
+                self.disable(group, kind)
             del group["children"][kind]
             self.save()
 
@@ -229,27 +278,38 @@ class Protection:
         return [dict(row) for pair, row in self.published if pair == symbol]
 
     def build_rows(self):
-        return [
-            (g["symbol"], dict(
-                id=("algo:" if kind == "sl" else "") + str(c["id"]),
-                group=cid,
-                entry=g["price"],
-                groupTime=max(
-                    ch.get("time", g["time"]) for ch in g["children"].values()
-                ),
-                kind=kind,
-                time=c.get("time", g["time"]),
-                direction="平多" if g["leg"] == "LONG" else "平空",
-                quantity=c.get("quantity", g["qty"]),
-                price=c["price"],
-                average="0",
-                filled=c.get("filled", "0"),
-                status="NEW",
-            ))
-            for cid, g in self.groups.items()
-            for kind, c in g["children"].items()
-            if c["id"]
-        ]
+        rows = []
+        for cid, g in self.groups.items():
+            if g["qty"] is None:
+                continue
+            stamp = max((c.get("time", g["time"]) for c in g["children"].values()), default=g["time"])
+            for kind, rate in zip(("tp", "sl"), g["rates"]):
+                c = g["children"].get(kind)
+                if not c:
+                    # Requested but unconfirmed sides remain visible after a failed POST.
+                    # Never label intentional removals or OCO cleanup as missing orders.
+                    if (not D(rate) or not D(g["qty"]) or kind in g.get("disabled", ())
+                            or g.get("stopping") or g.get("retiring") or g.get("finished")):
+                        continue
+                    try:
+                        price = trigger(g["price"], rate, g["leg"], kind, g["tick"])
+                    except ValueError:
+                        price = "0"
+                    c = dict(price=price)
+                known = bool(c.get("id"))
+                pending = bool(not known or c.get("canceling") or g.get("retiring")
+                               or g.get("finished") or g.get("stopping"))
+                rows.append((g["symbol"], dict(
+                    id=self.child_id(kind, c) if known else f"pending:{cid}:{kind}",
+                    client=c.get("client"), actual=c.get("actual"),
+                    group=cid, parent=g["parent"], entry=g["price"], groupTime=stamp,
+                    pending=pending, cancelable=not pending, remaining=g["qty"],
+                    kind=kind, time=c.get("time", stamp),
+                    direction="平多" if g["leg"] == "LONG" else "平空",
+                    quantity=c.get("quantity", g["qty"]), price=c["price"],
+                    average="0", filled=c.get("filled", "0"), status="NEW",
+                )))
+        return rows
 
     def resize(self, symbol, leg, quantity=None):
         """Consume protected lots FIFO; retain protection for any remaining lot."""
@@ -372,15 +432,108 @@ class Protection:
                 elif not D(g["qty"]) and not g["reserved"]:
                     self.discard(cid)
 
+    @staticmethod
+    def disable(group, kind):
+        if kind not in group.setdefault("disabled", []):
+            group["disabled"].append(kind)
+
+    def after_side_cancel(self, cid, g):
+        # The cancel response may include fills not yet observed on the stream.
+        if not D(g["qty"]):
+            g["finished"] = "flat"
+            self.save()
+            self.cleanup(cid, g)
+            return
+        if all(not D(rate) or kind in g.get("disabled", ())
+               for kind, rate in zip(("tp", "sl"), g["rates"])):
+            self.discard(cid)
+            return
+        for kind, child in list(g["children"].items()):
+            if (not g.get("stopping") and not child.get("actual") and
+                    D(child.get("quantity", g["qty"])) - D(child.get("filled", "0")) > D(g["qty"])):
+                self.cancel_children(g, only=kind)
+                self.arm(g)
+
+    def cancel_side(self, cid, symbol, kind, order_id):
+        with self.lock:
+            g = self.groups.get(cid)
+            if not g or g["symbol"] != symbol or kind not in ("tp", "sl"):
+                raise ValueError("保护单已结束")
+            child = g["children"].get(kind)
+            if not child or not child.get("id") or str(order_id) != self.child_id(kind, child):
+                raise ValueError("保护单已更新，请核对后重试")
+            if g.get("retiring") or g.get("finished") or g.get("stopping") or child.get("actual"):
+                raise ValueError("保护单执行中")
+            if child.get("canceling"):
+                raise ValueError("撤单待核对")
+            child["canceling"] = True
+            self.save()  # Persist intent before the request so late ACKs survive restart.
+            # A timeout is not evidence of cancellation. Leave the intent pending
+            # until a terminal event or authoritative reconciliation resolves it.
+            try:
+                self.cancel_children(g, only=kind, reason="手动单侧撤销")
+            except (ConnectionError, ExchangeError, ValueError) as exc:
+                if isinstance(exc, ExchangeError) and exc.status < 500 and exc.code not in (
+                    -2011, -2013, -1006, -1007
+                ):
+                    child.pop("canceling", None)
+                    self.save()
+                elif hasattr(self, "queue"):
+                    # Let the user stream settle first. Query only this side, at
+                    # most once, and never resend an ambiguous cancellation.
+                    check = dict(e="_check_cancel", parent=cid, kind=kind, client=child["client"])
+                    timer = threading.Timer(1, self.queue.put, args=(check,))
+                    timer.daemon = True
+                    timer.start()
+                raise
+            self.after_side_cancel(cid, g)
+
+    def check_cancel(self, cid, kind, client):
+        group = self.groups.get(cid)
+        if not group or group.get("stopping") or group.get("retiring") or group.get("finished"):
+            return
+        child = group["children"].get(kind)
+        if not child or child["client"] != client or not child.get("canceling"):
+            return
+        symbol = group["symbol"]
+        if kind == "tp":
+            order = self.api.call("/fapi/v1/order", dict(symbol=symbol, origClientOrderId=client),
+                                  signed=True)
+            event = dict(e="ORDER_TRADE_UPDATE", o=dict(s=symbol, c=client, X=order["status"],
+                         i=order["orderId"], z=order.get("executedQty")))
+        else:
+            order = self.api.call("/fapi/v1/algoOrder", dict(clientAlgoId=client), signed=True)
+            event = dict(e="ALGO_UPDATE", o=dict(s=symbol, caid=client, X=order["algoStatus"],
+                         aid=order["algoId"], ai=order.get("actualOrderId")))
+        if event["o"]["X"] in ("NEW", "PARTIALLY_FILLED"):
+            child.pop("canceling", None)
+            self.save()
+        self.update(event)
+
+    def acknowledge_cancel(self, cid, group, kind, *, reconciling=False):
+        child = group["children"][kind]
+        child["cancelReason"] = "手动单侧撤销" if child.get("canceling") else "交易所撤销"
+        self.publish_links()
+        self.disable(group, kind)
+        del group["children"][kind]
+        self.save()
+        # During reconciliation the other leg must be queried before it can be resized.
+        if not reconciling or not group["children"]:
+            self.after_side_cancel(cid, group)
+
     def cancel_group(self, cid, symbol):
         with self.lock:
             g = self.groups.get(cid)
             if not g or g["symbol"] != symbol:
                 raise ValueError("保护单已结束")
+            if g.get("stopping") or g.get("finished"):
+                raise ValueError("保护单执行中")
             g["retiring"] = True
+            g["reason"] = "手动整组撤销"
             self.save()
-            self.cancel_children(g)
-            self.discard(cid)
+            self.cleanup(cid, g)
+            if cid in self.groups:
+                raise ValueError("整组撤销待核对")
 
     def retire_flat(self, symbol, leg, stamp):
         # Journal the whole leg first. A failed DELETE must not leave other
@@ -392,6 +545,7 @@ class Protection:
             return
         for _, g in lots:
             g["retiring"] = True
+            g["reason"] = "持仓归零"
         self.save()
         for cid, g in lots:
             self.cleanup(cid, g)
@@ -404,7 +558,8 @@ class Protection:
             if kind not in g["children"]:
                 continue
             try:
-                self.cancel_children(g, g.get("finished"), only=kind)
+                self.cancel_children(g, g.get("finished"), only=kind,
+                                     reason=g.get("reason", "自动互撤"))
             except Exception as exc:
                 failed = True
                 self.api.report("保护撤单", exc)
@@ -428,6 +583,9 @@ class Protection:
         o = event.get("o", {})
         cid = o.get("c") or o.get("caid")
         status = o.get("X")
+        if typ == "_check_cancel":
+            self.check_cancel(event["parent"], event["kind"], event["client"])
+            return
         if typ == "_cleanup":
             group = self.groups.get(event["parent"])
             if group and (group.get("retiring") or group.get("finished") or group.get("stopping")):
@@ -436,6 +594,9 @@ class Protection:
         if typ == "ACCOUNT_UPDATE":
             for p in event["a"].get("P", []):
                 if D(p["pa"]) == 0:
+                    for g in self.groups.values():
+                        if g["qty"] is None and (g["symbol"], g["leg"]) == (p["s"], p["ps"]):
+                            g["flat_at"] = max(g.get("flat_at", 0), event.get("T") or 0)
                     self.retire_flat(p["s"], p["ps"], event.get("T"))
             return
         if typ not in ("ORDER_TRADE_UPDATE", "ALGO_UPDATE"):
@@ -453,6 +614,9 @@ class Protection:
         g = self.groups.get(cid)
         if g and g["qty"] is None:
             if status == "FILLED":
+                if g.get("flat_at", 0) > event["T"]:
+                    self.discard(cid)
+                    return
                 g.update(qty=o["z"], price=o["ap"], parent=str(o["i"]), time=event["T"])
                 self.save()
                 self.arm(g)
@@ -460,9 +624,20 @@ class Protection:
                 self.discard(cid)
             return
         for parent, g in list(self.groups.items()):
+            if o.get("s") and o["s"] != g["symbol"]:
+                continue
             for kind, c in list(g["children"].items()):
                 if c["client"] != cid and str(o.get("i", "")) != c.get("actual"):
                     continue
+                # A user-stream acknowledgement can resolve an ambiguous POST.
+                oid = o.get("aid") if typ == "ALGO_UPDATE" else (o.get("i") if kind == "tp" else None)
+                if not c.get("id") and oid:
+                    c["id"] = str(oid)
+                    self.save()
+                if (typ == "ALGO_UPDATE" and o.get("ai") not in (None, "", 0, "0")
+                        and not c.get("actual")):
+                    c["actual"] = str(o["ai"])
+                    self.save()
                 if g.get("retiring") or g.get("finished"):
                     if status in ("FILLED", "FINISHED", "CANCELED", "EXPIRED", "REJECTED"):
                         del g["children"][kind]
@@ -471,9 +646,6 @@ class Protection:
                         else:
                             self.cleanup(parent, g)
                     return
-                if typ == "ALGO_UPDATE" and o.get("ai") not in (None, "", 0, "0"):
-                    c["actual"] = str(o["ai"])
-                    self.save()
                 changed = self.account_fill(
                     g, c, o.get("aq") if typ == "ALGO_UPDATE" else o.get("z")
                 )
@@ -481,6 +653,9 @@ class Protection:
                     if status in ("CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"):
                         del g["children"][kind]
                         self.save()
+                    return
+                if status == "CANCELED" and not g.get("stopping"):
+                    self.acknowledge_cancel(parent, g, kind)
                     return
                 if status in ("EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"):
                     if kind == "sl":
@@ -554,6 +729,9 @@ class Protection:
                         signed=True,
                     )
                     if order["status"] == "FILLED":
+                        if g.get("flat_at", 0) > order["updateTime"]:
+                            self.discard(cid)
+                            continue
                         g.update(
                             qty=order["executedQty"],
                             price=order["avgPrice"],
@@ -595,6 +773,11 @@ class Protection:
                             if status in ("NEW", "PARTIALLY_FILLED"):
                                 g["stopping"] = True
                                 self.save()
+                    if status == "CANCELED" and not g.get("stopping"):
+                        self.acknowledge_cancel(cid, g, kind, reconciling=True)
+                        continue
+                    if status in ("NEW", "PARTIALLY_FILLED"):
+                        c.pop("canceling", None)
                     if kind == "tp" and g.get("stopping") and status == "CANCELED":
                         del g["children"][kind]
                         self.save()
