@@ -30,7 +30,18 @@ def rates(tp, sl):
     return result
 
 
+def positive(value):
+    """Never infer a fill from a quote, a limit price, or a missing field."""
+    try:
+        number = D(str(value))
+    except (ValueError, ArithmeticError):
+        return False
+    return number.is_finite() and number > 0
+
+
 def trigger(fill, rate, leg, kind, tick):
+    if not positive(fill) or not positive(tick):
+        raise ValueError("成交均价或价格步长待核对")
     long = leg == "LONG"
     up = long == (kind == "tp")
     price = D(fill) * (1 + (1 if up else -1) * D(rate) / 100)
@@ -58,9 +69,31 @@ class Protection:
         self.queue = SimpleQueue()
         self.on_terminal = None
         self.on_link = None
-        self.published = self.build_rows()
         self.revision = 0
+        self.restore_removals()
+        self.published = self.build_rows()
         threading.Thread(target=self.run, daemon=True).start()
+
+    def restore_removals(self):
+        # A previous running version can rewrite a cleaned journal on exit.
+        # Only honor explicitly archived, still-unfilled registrations.
+        archive = self.path.with_suffix(".removed")
+        if not archive.exists():
+            return
+        try:
+            removed = json.loads(archive.read_text())
+            reserved = {cid for d in self.deferred.values() for cid in d.get("lots", [])}
+            stale = [cid for cid, g in self.groups.items()
+                     if cid in removed and cid not in reserved and g.get("qty") is None
+                     and not any(g.get(k) for k in ("parent", "children", "reserved"))
+                     and all(g.get(k) == removed[cid].get(k)
+                             for k in ("symbol", "leg", "time", "tick", "rates"))]
+            if stale:
+                for cid in stale:
+                    del self.groups[cid]
+                self.save()
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            error_log.record("清理保护登记", exc)
 
     def save(self):
         tmp = self.path.with_suffix(".tmp")
@@ -68,7 +101,10 @@ class Protection:
         tmp.replace(self.path)
         self.published = self.build_rows()
         self.revision += 1
-        self.publish_links()
+        try:
+            self.publish_links()
+        except Exception as exc:
+            error_log.record("保护历史展示", exc)
 
     @staticmethod
     def child_id(kind, child):
@@ -90,7 +126,7 @@ class Protection:
                     ids.append(str(child["actual"]))
                 for oid in ids:
                     key = (group["symbol"], oid)
-                    meta = dict(group=cid, parent=group["parent"], entry=group["price"], kind=kind)
+                    meta = dict(group=cid, parent=group.get("parent"), entry=group.get("price"), kind=kind)
                     if child.get("cancelReason"):
                         meta["cancelReason"] = child["cancelReason"]
                     if previous.get(key) != meta:
@@ -130,8 +166,8 @@ class Protection:
         return self.api._request("/fapi/v1/" + path, params, method=method, signed=True)
 
     def arm(self, group):
-        if (D(group["qty"]) <= 0 or group.get("retiring") or group.get("finished")
-                or group.get("stopping")):
+        if (not positive(group.get("price")) or not positive(group.get("qty"))
+                or group.get("retiring") or group.get("finished") or group.get("stopping")):
             return
         for kind, rate in zip(("sl", "tp"), reversed(group["rates"])):
             if not D(rate) or kind in group["children"] or kind in group.get("disabled", ()):
@@ -280,36 +316,43 @@ class Protection:
     def build_rows(self):
         rows = []
         for cid, g in self.groups.items():
-            if g["qty"] is None:
-                continue
-            stamp = max((c.get("time", g["time"]) for c in g["children"].values()), default=g["time"])
-            for kind, rate in zip(("tp", "sl"), g["rates"]):
-                c = g["children"].get(kind)
-                if not c:
-                    # Requested but unconfirmed sides remain visible after a failed POST.
-                    # Never label intentional removals or OCO cleanup as missing orders.
-                    if (not D(rate) or not D(g["qty"]) or kind in g.get("disabled", ())
-                            or g.get("stopping") or g.get("retiring") or g.get("finished")):
-                        continue
-                    try:
-                        price = trigger(g["price"], rate, g["leg"], kind, g["tick"])
-                    except ValueError:
-                        price = "0"
-                    c = dict(price=price)
-                known = bool(c.get("id"))
-                pending = bool(not known or c.get("canceling") or g.get("retiring")
-                               or g.get("finished") or g.get("stopping"))
-                rows.append((g["symbol"], dict(
-                    id=self.child_id(kind, c) if known else f"pending:{cid}:{kind}",
-                    client=c.get("client"), actual=c.get("actual"),
-                    group=cid, parent=g["parent"], entry=g["price"], groupTime=stamp,
-                    pending=pending, cancelable=not pending, remaining=g["qty"],
-                    kind=kind, time=c.get("time", stamp),
-                    direction="平多" if g["leg"] == "LONG" else "平空",
-                    quantity=c.get("quantity", g["qty"]), price=c["price"],
-                    average="0", filled=c.get("filled", "0"), status="NEW",
-                )))
+            try:
+                self.append_rows(rows, cid, g)
+            except Exception as exc:
+                # A presentation failure cannot veto a journal write or startup.
+                error_log.record("保护单展示", exc)
         return rows
+
+    def append_rows(self, rows, cid, g):
+        if g["qty"] is None:
+            return
+        stamp = max((c.get("time", g["time"]) for c in g["children"].values()), default=g["time"])
+        for kind, rate in zip(("tp", "sl"), g["rates"]):
+            c = g["children"].get(kind)
+            if not c:
+                # Requested but unconfirmed sides remain visible after a failed POST.
+                # Never label intentional removals or OCO cleanup as missing orders.
+                if (not D(rate) or not D(g["qty"]) or kind in g.get("disabled", ())
+                        or g.get("stopping") or g.get("retiring") or g.get("finished")):
+                    continue
+                try:
+                    price = trigger(g.get("price"), rate, g["leg"], kind, g["tick"])
+                except ValueError:
+                    price = None
+                c = dict(price=price)
+            known = bool(c.get("id"))
+            pending = bool(not known or c.get("canceling") or g.get("retiring")
+                           or g.get("finished") or g.get("stopping"))
+            rows.append((g["symbol"], dict(
+                id=self.child_id(kind, c) if known else f"pending:{cid}:{kind}",
+                client=c.get("client"), actual=c.get("actual"),
+                group=cid, parent=g.get("parent"), entry=g.get("price"), groupTime=stamp,
+                pending=pending, cancelable=not pending, remaining=g["qty"],
+                kind=kind, time=c.get("time", stamp),
+                direction="平多" if g["leg"] == "LONG" else "平空",
+                quantity=c.get("quantity", g["qty"]), price=c["price"],
+                average="0", filled=c.get("filled", "0"), status="NEW",
+            )))
 
     def resize(self, symbol, leg, quantity=None):
         """Consume protected lots FIFO; retain protection for any remaining lot."""
@@ -583,6 +626,12 @@ class Protection:
         o = event.get("o", {})
         cid = o.get("c") or o.get("caid")
         status = o.get("X")
+        if typ == "_check_fill":
+            group = self.groups.get(event["parent"])
+            if group and not positive(group.get("price")):
+                self.recover_price(event["parent"], group)
+                self.arm(group)
+            return
         if typ == "_check_cancel":
             self.check_cancel(event["parent"], event["kind"], event["client"])
             return
@@ -612,15 +661,34 @@ class Protection:
         ):
             self.settle_close(cid, D(o.get("z") or 0))
         g = self.groups.get(cid)
-        if g and g["qty"] is None:
+        if g and (g["qty"] is None or not positive(g.get("price"))):
+            if o.get("s") and o["s"] != g["symbol"]:
+                return
             if status == "FILLED":
                 if g.get("flat_at", 0) > event["T"]:
                     self.discard(cid)
                     return
-                g.update(qty=o["z"], price=o["ap"], parent=str(o["i"]), time=event["T"])
+                first_fill = g["qty"] is None
+                if first_fill:
+                    if not positive(o.get("z")):
+                        raise ValueError("开仓成交数量待核对")
+                    g.update(qty=o["z"], price=None, parent=str(o["i"]), time=event["T"])
+                elif str(o["i"]) != g.get("parent"):
+                    return
+                if not positive(o.get("ap")):
+                    self.save()
+                    if first_fill:
+                        error_log.logger.warning("保护单等待开仓成交均价 %s", g["symbol"])
+                        if hasattr(self, "queue"):
+                            timer = threading.Timer(0.5, self.queue.put,
+                                                    args=(dict(e="_check_fill", parent=cid),))
+                            timer.daemon = True
+                            timer.start()
+                    return
+                g["price"] = o["ap"]
                 self.save()
                 self.arm(g)
-            elif status in ("EXPIRED", "CANCELED", "REJECTED", "EXPIRED_IN_MATCH"):
+            elif g["qty"] is None and status in ("EXPIRED", "CANCELED", "REJECTED", "EXPIRED_IN_MATCH"):
                 self.discard(cid)
             return
         for parent, g in list(self.groups.items()):
@@ -687,6 +755,16 @@ class Protection:
                     self.arm(g)
                 return
 
+    def recover_price(self, cid, group):
+        # Keep remaining quantity and existing exits when repairing an old journal.
+        order = self.api.call("/fapi/v1/order", dict(symbol=group["symbol"],
+                              origClientOrderId=cid), signed=True)
+        if (order.get("status") != "FILLED" or str(order.get("orderId")) != str(group.get("parent"))
+                or not positive(order.get("avgPrice"))):
+            raise ValueError("开仓成交均价待核对，未新增保护单")
+        group["price"] = order["avgPrice"]
+        self.save()
+
     def reconcile(self):
         for client, intent in list(self.deferred.items()):
             try:
@@ -722,6 +800,12 @@ class Protection:
                 if g.get("retiring") or g.get("finished"):
                     self.cleanup(cid, g)
                     continue
+                if g["qty"] is not None and not positive(g.get("price")):
+                    try:
+                        self.recover_price(cid, g)
+                    except (ValueError, ExchangeError, ConnectionError) as exc:
+                        # Even without an entry price, reconcile existing exits and flat positions.
+                        self.api.report("保护均价核对", exc)
                 if g["qty"] is None:
                     order = self.api.call(
                         "/fapi/v1/order",
@@ -732,9 +816,11 @@ class Protection:
                         if g.get("flat_at", 0) > order["updateTime"]:
                             self.discard(cid)
                             continue
+                        if not positive(order.get("executedQty")):
+                            raise ValueError("开仓成交数量待核对")
                         g.update(
                             qty=order["executedQty"],
-                            price=order["avgPrice"],
+                            price=order.get("avgPrice"),
                             parent=str(order["orderId"]),
                             time=order["updateTime"],
                         )

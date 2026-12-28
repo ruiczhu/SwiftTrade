@@ -17,7 +17,7 @@ import error_log
 from exchange import READ_BACKOFF, Binance, ExchangeError, diagnostic
 from manual_market import Market
 from order_history import DIRECTIONS, OrderHistory
-from protection import Protection, rates
+from protection import Protection, positive, rates
 from profiles import Profiles, STORE
 from trade_socket import TradeSocket, UserStream, LivePositions
 
@@ -890,6 +890,9 @@ class Panel:
                 return
             if old_stamp > stamp or D(row["filled"]) < D(old["filled"]):
                 return
+            if (row["status"] == old["status"] == "FILLED" and not positive(row["average"])
+                    and positive(old.get("average"))):
+                row["average"] = old["average"]
             row["time"] = min(old["time"], row["time"])
         timing = previous[1].get("timing",{}).copy() if previous else {}
         if not ack:
@@ -1182,7 +1185,11 @@ def main():
         error_log.logger.info("启动公网出口 %s，后台读取截止时间 %s", egress or "未知",
                               time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(READ_BACKOFF.until))
                               if READ_BACKOFF.until else "无限制")
-        run_panel()
+        try:
+            run_panel()
+        except Exception as exc:
+            error_log.record("SwiftTrade 启动或运行失败", exc)
+            raise
 
 
 def run_panel():
